@@ -4960,8 +4960,8 @@ void keep_alive(bool allow_store_helper = false) {
 #if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
   bool notified_catalog_ready = false;
   bool notified_catalog_unavailable = false;
-  bool notified_store_applied = false;
-  bool notified_store_unapplied = false;
+  bool notified_store_script_staged = false;
+  bool notified_store_setup_incomplete = false;
   uint64_t store_script_observed_ms = 0;
 #endif
   uint64_t last_queue_refresh_ms = 0;
@@ -6474,16 +6474,16 @@ void keep_alive(bool allow_store_helper = false) {
       }
       if (g_store_executor_ready.load(std::memory_order_acquire)) {
         if (g_store_full_install_eval.load(std::memory_order_acquire) == 1) {
-          if (!notified_store_applied) {
-            onion_notify(0, "KFC Store: Store layout script applied.");
-            notified_store_applied = true;
+          if (!notified_store_script_staged) {
+            onion_notify(0, "KFC Store: Store script received catalog. Check artwork.");
+            notified_store_script_staged = true;
           }
-        } else if (!notified_store_unapplied) {
+        } else if (!notified_store_setup_incomplete) {
           if (!store_script_observed_ms) store_script_observed_ms = now;
           if (now >= store_script_observed_ms &&
               now - store_script_observed_ms >= 5000) {
-            onion_notify(0, "KFC Store: layout not applied. Reopen Store after catalog is ready.");
-            notified_store_unapplied = true;
+            onion_notify(0, "KFC Store: Store setup did not finish. Reopen after catalog is ready.");
+            notified_store_setup_incomplete = true;
           }
         }
       }

@@ -23,10 +23,10 @@ versions remain unverified.
 In one timed firmware 13.20 run with ShellUI already settled, the fast-start
 client reached **Hook armed** about 2.3 seconds after ELF execution began and
 **Catalog ready** about 6.7 seconds after it began. A newly started ShellUI
-keeps a longer safety wait before injection. **Store layout script applied**
-appears after the original Store runs a fresh script, so its timing also
-depends on when you open the Store. These measurements are from one console,
-not a startup-time guarantee.
+keeps a longer safety wait before injection. **Store script received catalog**
+appears after the original Store runs a fresh script, so its timing depends on
+when you open the Store. It confirms script setup, not visible rendering.
+These measurements are from one console, not a startup-time guarantee.
 
 [YouTube demo](https://www.youtube.com/watch?v=fvehGI8kflM)
 
@@ -80,9 +80,9 @@ not a startup-time guarantee.
    PlayStation Store closed. Load the matching **`NativeStore.elf`**. The PS5
    keyboard asks for the backend IP and port shown by setup. Enter it once;
    the ELF saves it for later boots. Wait for **Catalog ready** before opening
-   the original PlayStation Store. **Store layout script applied** confirms
-   that its layout loaded. A separate OnionHEN load was not needed in the
-   tested firmware 13.20 setup.
+   the original PlayStation Store. **Store script received catalog** confirms
+   script setup; check the Store itself for the tabs, shelves, and artwork.
+   A separate OnionHEN load was not needed in the tested firmware 13.20 setup.
 
 ![First-run backend setup page with empty example fields](backend/docs/screenshots/first-run-setup.png)
 
@@ -100,7 +100,7 @@ configuration, console access, and administrator controls. The
 1. In **Administration → Overview**, check that the package folder is readable,
    the PS5 server address responds, and the package count is greater than zero.
 2. On the PS5, wait for **Hook armed** and **Catalog ready**, then open the
-   original PlayStation Store. **Store layout script applied** should appear.
+   original PlayStation Store. **Store script received catalog** should appear.
 3. Check that covers and shelves load, Browse lists your games, Search opens
    the keyboard, and the controller moves between cards normally.
 4. To verify downloads and installation, choose one small, compatible game

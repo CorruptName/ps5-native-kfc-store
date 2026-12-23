@@ -12,7 +12,7 @@ older `HomebrewTab` name. They belong to this same Native Store client. Load
 1. Start the separate backend on a PC or NAS reachable by your jailbroken PS5. Complete its browser setup first. Keep the backend running.
 2. Download `NativeStore.elf` from the matching client release. On a fresh PS5 boot, start your jailbreak and ELF loader, leave the original Store closed, and load the ELF.
 3. The PS5 keyboard asks for your backend address. Enter its LAN IP and port, such as `<backend-LAN-IP>:4178`. If the backend uses its default port, you can enter just the IP. Public hosts require an `https://` URL. The ELF checks `/api/health` and reports whether it connected. Correct the address in the keyboard if it cannot connect.
-4. Wait for **Hook armed** and **catalog ready**, then open the original PlayStation Store. Look for **Store layout script applied** and check the art, tabs, and shelves. The first load saves the address on the console; later boots skip the keyboard.
+4. Wait for **Hook armed** and **catalog ready**, then open the original PlayStation Store. Look for **Store script received catalog**, then check that the art, tabs, and shelves actually change. The first load saves the address on the console; later boots skip the keyboard.
 
 To change the backend later, close the Store and **send `NativeStore.elf` again** while its hook is already loaded. Wait for installs and the queue to finish first; the editor declines to open while either is active. The PS5 keyboard opens for a new address. After **server connected** and **server saved** appear, reboot the PS5, load the ELF once, and open the Store after **catalog ready**. The new server is applied after reboot so an active install or saved pairing cannot cross over to a different server. Press Circle to cancel and keep the current server, including cancelling any previously staged change. If the first-run keyboard is cancelled, times out, or fails, send the ELF again to reopen it without rebooting.
 
@@ -31,17 +31,24 @@ The payload reports major startup steps on the console. These messages describe 
 | Server saved. Reboot, then load the ELF again | A change is staged. The current Store session keeps its original server until the next boot. |
 | Hook armed. Waiting for catalog and Store. | The hook is ready to intercept a fresh Store script. It does **not** mean the Store layout was applied. |
 | Catalog ready (number of packages). Open or reopen Store. | The console helper received and validated the catalog from your backend. |
-| Store layout script applied | The Store script accepted the layout. The catalog should now appear in the original Store. |
+| Store script received catalog. Check artwork. | The catalog reached the Store's JavaScript. This does not confirm that its data cache or visible layout changed. Check the Store itself. |
 | Still waiting for catalog. Check backend if it persists. | If this remains, check that the backend is running, the PS5 can reach it, and `/data/kfcstore/server-origin.txt` contains the correct origin. |
-| Layout not applied. Reopen Store after catalog is ready. | Close the original Store completely and reopen it once. If it is still blank, reboot and load the ELF before opening Store. A Store script already cached on this boot may not run again just by returning Home. |
+| Store setup did not finish. Reopen after catalog is ready. | The Store script did not finish accepting the catalog. Close the original Store completely and reopen it once after **catalog ready**. If it is still blank, reboot and load the ELF before opening Store. A Store script already cached on this boot may not run again just by returning Home. |
 | Open the PS5 keyboard to change Store server | The hook is already loaded. A second ELF send requests the server editor without reinstalling the hook. |
 
 Catalog and layout status messages appear once per ShellUI load. These are startup notifications, not download progress messages. A second ELF send opens the server editor; it does not repair a missed Store startup.
 
+If **Store script received catalog** appears but the original Store still has
+stock tabs and empty placeholder shelves, the script ran without a visible
+layout replacement. A different active Store bundle or data path may be the
+cause. The public client writes stage counters to
+`/user/data/KfcStoreProbe/visual.txt` after the Store opens; those counters can
+locate the failed stage without loading another ELF.
+
 In one timed firmware 13.20 run with ShellUI already settled, **Hook armed**
 appeared about 2.3 seconds after ELF execution began and **Catalog ready**
 about 6.7 seconds after it began. A newly started ShellUI uses a longer safety
-wait before injection. The layout message appears only after the original
+wait before injection. The Store-script message appears only after the original
 Store runs a fresh script. Network and backend response time can vary.
 
 ## Build from source (optional)
