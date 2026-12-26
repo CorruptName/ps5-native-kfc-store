@@ -109,6 +109,9 @@ extern "C" int sceNetCtlInit(void);
 
 #include <onion/detour.h>
 #include <onion/log.h>
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+#include "store_diagnostic_log.hpp"
+#endif
 #if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
 #include <onion/notify.h>
 #endif
@@ -815,6 +818,13 @@ const char kStoreStatusTimerScript[] =
     "}catch(_){}},10000);})()";
 #endif
 
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+StoreDiagnosticLog g_store_diagnostic_log;
+const char kStoreDiagnosticsScript[] =
+#include "store_diagnostics_js.inc"
+    ;
+#endif
+
 bool state_dir() {
   if (mkdir(kDir, 0755) < 0 && errno != EEXIST) return false;
   struct stat st {};
@@ -834,6 +844,31 @@ void status(const char *message) {
   if (ok) ok = rename(tmp, kStatus) == 0;
   if (!ok) (void)unlink(tmp);
 }
+
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+void flush_store_diagnostics() {
+  static unsigned written = 0;
+  unsigned revision = 0;
+  const auto report = g_store_diagnostic_log.snapshot(revision);
+  if (revision == written || report.empty() || !state_dir()) return;
+  char tmp[] = "/user/data/HomebrewTabRuntime/store-diagnostics.jsonl.XXXXXX";
+  const int fd = mkstemp(tmp);
+  if (fd < 0) return;
+  bool ok = fchmod(fd, 0600) == 0;
+  size_t done = 0;
+  while (ok && done < report.size()) {
+    const ssize_t n = write(fd, report.data() + done, report.size() - done);
+    if (n > 0) done += static_cast<size_t>(n);
+    else if (n < 0 && errno == EINTR) continue;
+    else ok = false;
+  }
+  if (ok) ok = fsync(fd) == 0;
+  ok = close(fd) == 0 && ok;
+  if (ok) ok = rename(tmp, "/user/data/HomebrewTabRuntime/store-diagnostics.jsonl") == 0;
+  if (ok) written = revision;
+  else (void)unlink(tmp);
+}
+#endif
 
 #if defined(HBT_STORE_STARTUP_TRACE) && HBT_STORE_STARTUP_TRACE
 uint64_t monotonic_ms();
@@ -1577,6 +1612,11 @@ bool console_method_shape(MonoMethod *method) {
 }
 
 void console_log_hook(MonoString *message, int level, void *a, void *b) {
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+  if (message && g_mono.string_length && g_mono.string_chars &&
+      g_store_diagnostic_log.accept(g_mono.string_chars(message),
+                                    g_mono.string_length(message))) return;
+#endif
   // Handle known Store bridge markers before forwarding ordinary logs.
 #if defined(HBT_STORE_NATIVE_LOGIN) && HBT_STORE_NATIVE_LOGIN
   if (message && g_mono.string_length && g_mono.string_chars) {
@@ -2681,6 +2721,9 @@ void run_script_hook(MonoObject *executor, MonoObject *bundle) {
 #endif
 #endif
   if (probe_store) {
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+    (void)eval(executor, kStoreDiagnosticsScript, "kfc-store-diagnostics.js");
+#endif
 #if defined(HBT_STORE_DIRECT_INSTALL_LIVE) && HBT_STORE_DIRECT_INSTALL_LIVE
     g_store_install_observer_eval.store(0, std::memory_order_relaxed);
     g_store_install_observer_arm_eval.store(0, std::memory_order_relaxed);
@@ -3776,6 +3819,11 @@ void run_script_hook(MonoObject *executor, MonoObject *bundle) {
       g_store_search_probe_eligible_revision.store(
           g_store_search_executor_revision.load(std::memory_order_acquire),
           std::memory_order_release);
+#endif
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+    (void)eval(executor,
+        "var d=globalThis.__kfcStoreDiagnosticsV1;if(d)d.sample();",
+        "kfc-store-diagnostics-sample.js");
 #endif
     g_store_executor_ready.store(true, std::memory_order_release);
   }
@@ -6454,6 +6502,9 @@ void keep_alive(bool allow_store_helper = false) {
     }
 #endif
     const uint64_t now = monotonic_ms();
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+    flush_store_diagnostics();
+#endif
 #if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD && \
     defined(HBT_STORE_FULL_VISUAL) && HBT_STORE_FULL_VISUAL
     if (allow_store_helper && g_store_notification_target && now) {

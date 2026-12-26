@@ -9,6 +9,19 @@ option(HOMEBREW_TAB_STARTUP_TRACE
   "Record fixed startup stages in ShellUI status.txt for diagnostic builds" OFF)
 option(HOMEBREW_TAB_DIAG_SKIP_PAD
   "Diagnostic only: keep the physical install gate closed without starting the pad poller" OFF)
+option(HOMEBREW_TAB_STORE_DIAGNOSTICS
+  "Record bounded Store adapter state and redacted JS errors locally" OFF)
+if(HOMEBREW_TAB_STORE_DIAGNOSTICS)
+  set(_diag_js "${CMAKE_CURRENT_SOURCE_DIR}/../../../store-rnps-js-hook/diagnostics.js")
+  set(_diag_inc "${CMAKE_CURRENT_BINARY_DIR}/store_diagnostics_js.inc")
+  add_custom_command(OUTPUT "${_diag_inc}"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${_diag_js}" "-DOUTPUT=${_diag_inc}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedStoreScript.cmake"
+    DEPENDS "${_diag_js}" "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/EmbedStoreScript.cmake"
+    VERBATIM)
+  target_sources(HomebrewTabShell PRIVATE "${_diag_inc}")
+  target_include_directories(HomebrewTabShell PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 option(HOMEBREW_TAB_ENABLE_STORE_SESSION_PROBE
   "Build a read-only UID0 KFC app-session probe in the ShellUI worker" OFF)
 option(HOMEBREW_TAB_ENABLE_STORE_VISUAL_PROBE
@@ -155,6 +168,7 @@ endif()
 option(HOMEBREW_TAB_ENABLE_SHAPE_PROBE
   "Build the one-off Library/Home response-shape diagnostic" OFF)
 target_compile_definitions(HomebrewTabShell PRIVATE
+  HBT_STORE_DIAGNOSTICS=$<BOOL:${HOMEBREW_TAB_STORE_DIAGNOSTICS}>
   HBT_STORE_STARTUP_TRACE=$<BOOL:${HOMEBREW_TAB_STARTUP_TRACE}>
   HBT_STORE_DIAG_SKIP_PAD=$<BOOL:${HOMEBREW_TAB_DIAG_SKIP_PAD}>
   KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT=$<BOOL:${HOMEBREW_TAB_ENABLE_STORE_NATIVE_LAYOUT_V2_TRANSPORT}>

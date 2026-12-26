@@ -45,6 +45,12 @@
   var installReplayReady = 0;
 
   function bump(number) { return number < 65535 ? number + 1 : 65535; }
+  function diagnostic(stage, error) {
+    try {
+      var d = root.__kfcStoreDiagnosticsV1;
+      if (d && typeof d.report === 'function') d.report(stage, error);
+    } catch (_) {}
+  }
   function own(object, key) {
     return Reflect.apply(Object.prototype.hasOwnProperty, object, [key]);
   }
@@ -80,6 +86,7 @@
     if (!descriptor || !descriptor.writable ||
         typeof descriptor.value !== 'function') {
       state = 6;
+      diagnostic('bgs-unsupported-export');
       return;
     }
     var prior = descriptor.value;
@@ -89,7 +96,10 @@
       }
       bgsCalls = bump(bgsCalls);
       var source = this;
-      var output = Reflect.apply(prior, source, arguments);
+      diagnostic('bgs-load-start');
+      var output;
+      try { output = Reflect.apply(prior, source, arguments); }
+      catch (error) { diagnostic('bgs-load-threw', error); throw error; }
       if (!output || typeof output.then !== 'function') return output;
       return output.then(function (value) {
         if (state !== 3) return value;
@@ -98,6 +108,7 @@
             typeof cache.id !== 'string' ||
             !cache.navTree || !Array.isArray(cache.views)) {
           overlayMissed = bump(overlayMissed);
+          diagnostic('bgs-cache-shape-mismatch');
           return value;
         }
         cacheSeen = bump(cacheSeen);
@@ -112,7 +123,7 @@
             try {
               updated = fullOverlay.overlayExperience(cache);
               usedFull = !!updated;
-            } catch (_) { errors = bump(errors); }
+            } catch (error) { errors = bump(errors); diagnostic('full-overlay-threw', error); }
           }
           if (!updated) updated = fetchAdapter.overlayExperience(cache);
           var navMatches = usedFull ? !!(fullOverlay &&
@@ -137,6 +148,7 @@
                     detailViewsConfirmed = bump(detailViewsConfirmed);
                     overlayApplied = bump(overlayApplied);
                     liveSource = source;
+                    diagnostic('bgs-overlay-active');
                     return value;
                   }
                 }
@@ -153,8 +165,12 @@
             }
           }
           overlayMissed = bump(overlayMissed);
-        } catch (_) { errors = bump(errors); }
+        } catch (error) { errors = bump(errors); diagnostic('bgs-overlay-threw', error); }
+        diagnostic('bgs-load-finished');
         return value;
+      }, function (error) {
+        diagnostic('bgs-load-rejected', error);
+        throw error;
       });
     };
     try {
@@ -164,6 +180,7 @@
       originalLoad = prior;
       wrappedLoad = next;
       state = 3;
+      diagnostic('bgs-decorated');
     } catch (_) {
       errors = bump(errors);
       state = 6;
@@ -183,6 +200,7 @@
                                [module, exports, innerRequire]);
       } catch (error) {
         state = 8;
+        diagnostic('bgs-factory-threw', error);
         throw error;
       }
       if (state === 2) decorate(module && module.exports);

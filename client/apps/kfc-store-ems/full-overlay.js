@@ -2816,18 +2816,27 @@ function installDraft(storeSafe) {
 }
 
 function installDraftFromAdapter(categoryId) {
-  const adapter = root?.__kfcStoreFetchAdapterV1;
-  if (!adapter || typeof adapter.syntheticCategoryPage !== "function") return false;
-  const page = adapter.syntheticCategoryPage(categoryId, 0, 1000);
-  if (!page || !Array.isArray(page.products) ||
-      page.products.length !== page.totalNumProducts) return false;
-  const v2 = typeof adapter.nativeStoreLayoutV2 === "function" ?
-    adapter.nativeStoreLayoutV2() : null;
-  const v1 = typeof adapter.nativeStoreLayout === "function" ?
-    adapter.nativeStoreLayout() : null;
-  return installDraft({ categoryResponse: page, categoryPages: [page],
-    ...(v1 ? { nativeStoreLayout: v1 } : {}),
-    ...(v2 ? { nativeStoreLayoutV2: v2 } : {}) });
+  try {
+    const adapter = root?.__kfcStoreFetchAdapterV1;
+    if (!adapter || typeof adapter.syntheticCategoryPage !== "function") return false;
+    const page = adapter.syntheticCategoryPage(categoryId, 0, 1000);
+    if (!page || !Array.isArray(page.products) ||
+        page.products.length !== page.totalNumProducts) return false;
+    const v2 = typeof adapter.nativeStoreLayoutV2 === "function" ?
+      adapter.nativeStoreLayoutV2() : null;
+    const v1 = typeof adapter.nativeStoreLayout === "function" ?
+      adapter.nativeStoreLayout() : null;
+    return installDraft({ categoryResponse: page, categoryPages: [page],
+      ...(v1 ? { nativeStoreLayout: v1 } : {}),
+      ...(v2 ? { nativeStoreLayoutV2: v2 } : {}) });
+    } catch (error) {
+    try {
+      const diagnostics = root?.__kfcStoreDiagnosticsV1;
+      if (diagnostics && typeof diagnostics.report === "function")
+        diagnostics.report("install-draft-threw", error);
+    } catch (_) {}
+    throw error;
+  }
 }
 
 function buildDraftOverlay(experience, storeSafe, preferV2) {
