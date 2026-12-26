@@ -2,9 +2,38 @@
 
 This opt-in profile records loader state and JavaScript exceptions when the
 catalog is ready and the layout script installs, but the Store remains blank.
-The diagnostic ELF has not yet been built or tested on firmware 13.60.
+The diagnostic ELF has been built on Windows and passed the public artifact
+checks. It has not yet been tested on firmware 13.60.
 
 ## Build
+
+### Native Windows
+
+`apps/native-store-client/tools/build-store-windows.py` builds the same public
+profile without MSYS2 or Docker. It requires Python 3.9+, LLVM 18, CMake 3.24+
+(tested with 3.31.6), Ninja, Node 22.13+, the populated SDK, and the pinned
+OnionHEN checkout. Install the JavaScript dependencies with `npm ci` in
+`apps/kfc-store-ems` first.
+
+From `client`, supplying paths for the tools installed on your machine:
+
+```powershell
+python apps/native-store-client/tools/build-store-windows.py --sdk toolchains/ps5-payload-sdk --llvm C:/tools/llvm18/bin --cmake C:/tools/cmake/bin/cmake.exe --ninja C:/tools/ninja.exe --node C:/tools/node/node.exe --onion references/onionhen-v1-homebrew/source --diagnostics
+```
+
+The output is `apps/native-store-client/build-store-windows/NativeStore.elf`.
+The script verifies the OnionHEN revision, builds the helpers, checks their
+imports, verifies public/diagnostic compile definitions, and runs the existing
+public artifact checks. It never sends a payload to a console.
+
+The tested SDK sysroot is from the official `ps5-payload-dev/pacbrew-repo`
+v0.41.1 `ps5-payload-dev.tar.gz` release (SHA-256
+`e811bc2e4676c5bb7f80a8fe928d2985dce599996a5ca6b54da3e72699287887`).
+It includes the required Jansson and libsodium target libraries. Linux archive
+symlinks must be preserved or materialized as their target files when extracting
+on Windows; silently skipping them leaves necessary C headers missing.
+
+### MSYS2 Windows
 
 Use the Windows MSYS2 CLANG64 environment described in [README.md](README.md).
 The SDK must include PS5-target `libjansson.a`, `libsodium.a`, and their headers
@@ -59,6 +88,7 @@ From the repository root:
 node --test client/apps/store-rnps-js-hook/diagnostics.test.js backend/test/store-artwork-fallback.test.js
 ```
 
-These tests validate diagnostic behavior and artwork regression handling. They
-do not validate native linking or console compatibility. No firmware-specific
-fix for the remaining blank tabs has been established yet.
+These tests validate diagnostic behavior and artwork regression handling.
+Native linking has also passed using the Windows profile above, but console
+compatibility remains untested. No firmware-specific fix for the remaining
+blank tabs has been established yet.
