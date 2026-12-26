@@ -3821,9 +3821,12 @@ void run_script_hook(MonoObject *executor, MonoObject *bundle) {
           std::memory_order_release);
 #endif
 #if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
-    (void)eval(executor,
-        "var d=globalThis.__kfcStoreDiagnosticsV1;if(d)d.sample();",
+    const bool diagnostics_sample_ok = eval(executor,
+        "(function(){var d=globalThis.__kfcStoreDiagnosticsV1;"
+        "if(!d)throw new Error('diagnostics-missing');d.sample();})()",
         "kfc-store-diagnostics-sample.js");
+    LOG_INFO("Store diagnostics post-bundle sample eval=%d",
+             diagnostics_sample_ok ? 1 : 0);
 #endif
     g_store_executor_ready.store(true, std::memory_order_release);
   }

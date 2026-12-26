@@ -3,6 +3,11 @@
   'use strict';
   if (root.__kfcStoreDiagnosticsV1) return;
   var count = 0;
+  // Store bootstrap may replace console.log after the native bridge works.
+  // Keep the original receiver and function without altering global logging.
+  var consoleReceiver = root.console;
+  var consoleLog = consoleReceiver && consoleReceiver.log;
+  var apply = Reflect.apply;
   function clean(value) {
     var text;
     try { text = String(value || ''); } catch (_) { return '<unreadable>'; }
@@ -22,11 +27,11 @@
       }
       if (name === 'KfcFullOverlay' && input.lastError) output.lastError = clean(input.lastError);
       return output;
-      } catch (_) { return {statusFailed: true}; }
+    } catch (_) { return {statusFailed: true}; }
   }
   function report(stage, error) {
     try {
-      if (count >= 32 || !root.console || typeof root.console.log !== 'function') return;
+      if (count >= 32 || typeof consoleLog !== 'function') return;
       var value = {seq: ++count, stage: clean(stage),
         bgs: status('__kfcStoreBgsAdapterV1'),
         catalog: status('__kfcStoreCatalogAdapterV1'),
@@ -34,7 +39,7 @@
         overlay: status('KfcFullOverlay')};
       if (error) value.error = {name: clean(error.name), message: clean(error.message || error)};
       var json = JSON.stringify(value);
-      if (json.length <= 3000) root.console.log('kfcdiag1|' + json);
+      if (json.length <= 3000) apply(consoleLog, consoleReceiver, ['kfcdiag1|' + json]);
     } catch (_) { /* Diagnostics must never replace the original error. */ }
   }
   function sample() {

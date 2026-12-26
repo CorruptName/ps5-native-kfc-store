@@ -38,6 +38,16 @@ test("redacts URLs and console tokens from actual error messages", () => {
   assert.doesNotMatch(error.message, /password|secret=value|hidden|ABC|DEF|\n/);
 });
 
+test("keeps the working log sink when the Store replaces console.log", () => {
+  const {context, lines, timers} = harness();
+  context.console.log = () => {};
+  context.__kfcStoreDiagnosticsV1.sample();
+  context.console = {log() { throw new Error("replacement logger"); }};
+  timers.forEach(t => t.fn());
+  assert.deepEqual(lines.map(l => JSON.parse(l.slice(9)).stage),
+    ["diagnostics-ready", "bundle-return", "after-1000ms", "after-5000ms", "after-15000ms"]);
+});
+
 test("installDraftFromAdapter reports the actual exception and rethrows it unchanged", () => {
   const {context, lines} = harness();
   const expected = new Error("specific catalog failure");

@@ -70,6 +70,12 @@ messages reach the hook. The native worker writes the file, not the log hook.
 
 Events include immediate and 1/5/15-second samples, BGS decoration and load
 stages, cache-shape mismatch, overlay activation, and caught exceptions.
+The logger retains its original console function so Store startup replacing
+`console.log` cannot silently disable later samples. Native syslog also records
+whether the post-bundle sample evaluation succeeded. BGS call events include
+the first argument's type and, for a short identifier, its experience name;
+all other argument contents are omitted. Observation does not widen the
+adapter's accepted experience or change delegation.
 Error names and messages are retained with URLs and known token formats
 redacted and text length limited. Adapter snapshots include numeric and boolean
 status fields plus the overlay's last error. Treat logs as diagnostic data and

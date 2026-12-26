@@ -91,6 +91,15 @@
     }
     var prior = descriptor.value;
     var next = function () {
+      try {
+        if (root.__kfcStoreDiagnosticsV1) {
+          var experience = arguments[0];
+          var label = typeof experience;
+          if (typeof experience === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(experience))
+            label += ':' + experience;
+          diagnostic('bgs-call:' + label);
+        }
+      } catch (_) {}
       if (arguments[0] !== 'storeExperience') {
         return Reflect.apply(prior, this, arguments);
       }
