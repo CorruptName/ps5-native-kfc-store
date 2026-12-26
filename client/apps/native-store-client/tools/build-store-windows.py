@@ -130,6 +130,7 @@ cxx = '-isystem ' + quote(target / 'include/c++/v1') + ' ' + flags + ' -frtti -f
 # Both CMake executables explicitly link kernel_sys. Match the SDK wrapper's
 # behavior of omitting its default kernel_web when a kernel import is supplied.
 libs = ' '.join(quote(x) for x in deps if x != '-lkernel_web')
+search = ' '.join(quote('-L' + str(x)) for x in (target / 'lib', homebrew / 'lib'))
 toolchain = out / 'windows-ps5.cmake'
 toolchain.write_text(f'''set(CMAKE_SYSTEM_NAME FreeBSD)
 set(CMAKE_SYSTEM_VERSION 9)
@@ -146,6 +147,7 @@ set(CMAKE_OBJCOPY {quote(llvm / 'llvm-objcopy.exe')})
 set(CMAKE_C_FLAGS_INIT [=[{flags}]=])
 set(CMAKE_CXX_FLAGS_INIT [=[{cxx}]=])
 set(CMAKE_ASM_FLAGS_INIT [=[{flags}]=])
+set(CMAKE_EXE_LINKER_FLAGS_INIT [=[{search}]=])
 set(CMAKE_C_STANDARD_LIBRARIES [=[{libs}]=])
 set(CMAKE_CXX_STANDARD_LIBRARIES [=[-lunwind -lc++abi -lc++ {libs}]=])
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
@@ -183,6 +185,11 @@ if args.diagnostics and '-DHBT_STORE_DIAGNOSTICS=1' not in shell[0]['command']:
 if archive.as_posix() not in (out / 'CMakeCache.txt').read_text():
     raise SystemExit('The isolated public broker archive override was ignored')
 run(cmake, '--build', out, '--target', 'HomebrewTab', '--parallel', '4')
+for elf in (out / 'HomebrewTab.elf', out / 'HomebrewTabShell.elf'):
+    dynamic = run(llvm / 'llvm-readelf.exe', '-d', elf, capture=True)
+    needed = re.findall(r'\(NEEDED\).*?\[([^\]]+)\]', dynamic)
+    if 'libkernel_sys.sprx' not in needed or 'libkernel_sys.so' in needed:
+        raise SystemExit(f'{elf.name} selected an incompatible kernel import: {needed}')
 run(sys.executable, project / 'tools/check_store_public_artifacts.py',
     out / 'HomebrewTabShell.elf', out / 'HomebrewTab.elf', helper, archive, installer,
     out / 'store-public-build.json')
