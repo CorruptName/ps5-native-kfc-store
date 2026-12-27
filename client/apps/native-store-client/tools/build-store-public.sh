@@ -141,6 +141,7 @@ ld.lld -m elf_x86_64 --shared -soname libSceCommonDialog.sprx \
     -D_store_node_executable:FILEPATH="$node_for_cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DHOMEBREW_TAB_STARTUP_TRACE="${NATIVE_STORE_STARTUP_TRACE:-OFF}" \
+    -DHOMEBREW_TAB_STORE_DIAGNOSTICS="${NATIVE_STORE_DIAGNOSTICS:-OFF}" \
     -DHOMEBREW_TAB_DIAG_SKIP_PAD="${NATIVE_STORE_DIAG_SKIP_PAD:-OFF}" \
     -DHOMEBREW_TAB_STORE_PUBLIC_BUILD=ON \
     -DONIONHEN_SOURCE_DIR="$onion_source" \

@@ -48,6 +48,7 @@ void StoreInstallStatusModel::activated(const StoreInstallBridge &bridge,
                                         StoreInstallForeground &foreground) {
   epoch_ = bridge.epoch();
   product_id_.clear();
+  native_result_ = 0;
   native_acknowledged_ = false;
   native_terminal_proven_ = false;
   observer_ready_ = false;
@@ -105,6 +106,7 @@ bool StoreInstallStatusModel::begin_dispatch(
       !valid_product(synthetic_product_id)) return false;
   product_id_ = synthetic_product_id;
   state_ = StoreInstallUiState::dispatching;
+  native_result_ = 0;
   native_acknowledged_ = false;
   native_terminal_proven_ = false;
   kfcqi_accepted_ = false;
@@ -263,6 +265,7 @@ void StoreInstallStatusModel::observe_status(const StoreResidentStatus &status,
       }
       state_ = StoreInstallUiState::failed;
       native_terminal_proven_ = true;
+      native_result_ = status.native_result;
       bridge.release_after_native_reconciliation();
     } else if (status.state == "accepted") {
       running_transition_seen_ = true;

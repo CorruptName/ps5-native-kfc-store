@@ -505,6 +505,8 @@ StoreResidentStatus fetch_store_resident_status(StoreResidentIo &io) {
       cJSON_GetObjectItemCaseSensitive(root.get(), "totalBytes") : nullptr;
   const cJSON *product = root ?
       cJSON_GetObjectItemCaseSensitive(root.get(), "productId") : nullptr;
+  const cJSON *native_result = root ?
+      cJSON_GetObjectItemCaseSensitive(root.get(), "nativeResult") : nullptr;
   const cJSON *reinstallable = root ?
       cJSON_GetObjectItemCaseSensitive(root.get(), "reinstallableProductIds") :
       nullptr;
@@ -516,7 +518,12 @@ StoreResidentStatus fetch_store_resident_status(StoreResidentIo &io) {
       !cJSON_IsString(state) || !state->valuestring ||
       !status_state(state->valuestring) ||
       !status_bytes(downloaded) || !status_bytes(total) ||
-      downloaded->valuedouble > total->valuedouble || fields != 7 ||
+      downloaded->valuedouble > total->valuedouble || fields != (native_result ? 8 : 7) ||
+      (native_result && (!cJSON_IsNumber(native_result) ||
+       native_result->valuedouble < -2147483648.0 ||
+       native_result->valuedouble > 2147483647.0 ||
+       native_result->valuedouble != native_result->valueint ||
+       std::string_view(state->valuestring) != "failed")) ||
       !cJSON_IsString(product) || !product->valuestring ||
       (product->valuestring[0] &&
        !synthetic_product_id(product->valuestring)) ||
@@ -542,6 +549,7 @@ StoreResidentStatus fetch_store_resident_status(StoreResidentIo &io) {
   status.downloaded_bytes =
       static_cast<std::uint64_t>(downloaded->valuedouble);
   status.total_bytes = static_cast<std::uint64_t>(total->valuedouble);
+  status.native_result = native_result ? native_result->valueint : 0;
   return status;
 }
 

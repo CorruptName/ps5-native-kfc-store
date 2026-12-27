@@ -18,7 +18,15 @@ matching release ELF accepted the backend address through the PS5 keyboard
 without a separate OnionHEN load. Store artwork, configured tabs, Search, and
 navigation worked, and a 1.03 GB PS5 base game reached Installed. Two queued
 base game installs had completed on an earlier public build. Other firmware
-versions remain unverified.
+versions remain unverified except for the 13.60 testing described below.
+
+On a PS5 Pro running **13.60**, the compatibility fixes restored populated
+tabs and artwork after scrolling/navigation. A native low-space rejection
+displayed Retry; changing the installation destination and retrying in the same
+session was accepted into Downloads and began transferring. Completion was not
+checked for that run, and **14.00 remains unverified**. See the
+[13.60 validation notes](client/FIRMWARE-13.60.md), including the distinction
+between the console-tested diagnostic build and the cleaned release code.
 
 In one timed firmware 13.20 run with ShellUI already settled, the fast-start
 client reached **Hook armed** about 2.3 seconds after ELF execution began and

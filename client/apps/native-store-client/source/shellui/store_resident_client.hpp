@@ -39,6 +39,8 @@ struct StoreResidentStatus {
   std::string product_id;
   std::uint64_t downloaded_bytes = 0;
   std::uint64_t total_bytes = 0;
+  // Display-only error for the exact product's confirmed native failure.
+  int native_result = 0;
   // Synthetic IDs only. A listed previously completed base package has a
   // fresh, authoritative absent-title observation from the native helper.
   std::vector<std::string> reinstallable_product_ids;

@@ -62,6 +62,7 @@ extern "C" int sceNetCtlInit(void);
 #include "store_press_message_channel.hpp"
 #if defined(HBT_STORE_NATIVE_SCENE_PROBE) && HBT_STORE_NATIVE_SCENE_PROBE
 #include "store_install_scene_foreground.hpp"
+#include "store_scene_retry.hpp"
 #endif
 #include "store_resident_private_key.hpp"
 #if defined(HBT_STORE_DIRECT_INSTALL_LIVE) && HBT_STORE_DIRECT_INSTALL_LIVE
@@ -109,6 +110,9 @@ extern "C" int sceNetCtlInit(void);
 
 #include <onion/detour.h>
 #include <onion/log.h>
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+#include "store_diagnostic_log.hpp"
+#endif
 #if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
 #include <onion/notify.h>
 #endif
@@ -380,6 +384,10 @@ std::atomic<uint64_t> g_store_ui_last_sample_ms{0};
 std::atomic<unsigned> g_store_ui_sample_count{0};
 std::atomic<unsigned> g_store_ui_store_samples{0};
 std::atomic<unsigned> g_store_ui_last_kind{0};
+std::atomic<unsigned> g_store_ui_arm_attempts{0};
+std::atomic<unsigned> g_store_ui_arm_failure{0};
+std::atomic<uint64_t> g_store_ui_last_arm_ms{0};
+std::atomic<unsigned> g_store_ui_read_failure{0};
 #endif
 #endif
 #endif
@@ -815,6 +823,13 @@ const char kStoreStatusTimerScript[] =
     "}catch(_){}},10000);})()";
 #endif
 
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+StoreDiagnosticLog g_store_diagnostic_log;
+const char kStoreDiagnosticsScript[] =
+#include "store_diagnostics_js.inc"
+    ;
+#endif
+
 bool state_dir() {
   if (mkdir(kDir, 0755) < 0 && errno != EEXIST) return false;
   struct stat st {};
@@ -834,6 +849,31 @@ void status(const char *message) {
   if (ok) ok = rename(tmp, kStatus) == 0;
   if (!ok) (void)unlink(tmp);
 }
+
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+void flush_store_diagnostics() {
+  static unsigned written = 0;
+  unsigned revision = 0;
+  const auto report = g_store_diagnostic_log.snapshot(revision);
+  if (revision == written || report.empty() || !state_dir()) return;
+  char tmp[] = "/user/data/HomebrewTabRuntime/store-diagnostics.jsonl.XXXXXX";
+  const int fd = mkstemp(tmp);
+  if (fd < 0) return;
+  bool ok = fchmod(fd, 0600) == 0;
+  size_t done = 0;
+  while (ok && done < report.size()) {
+    const ssize_t n = write(fd, report.data() + done, report.size() - done);
+    if (n > 0) done += static_cast<size_t>(n);
+    else if (n < 0 && errno == EINTR) continue;
+    else ok = false;
+  }
+  if (ok) ok = fsync(fd) == 0;
+  ok = close(fd) == 0 && ok;
+  if (ok) ok = rename(tmp, "/user/data/HomebrewTabRuntime/store-diagnostics.jsonl") == 0;
+  if (ok) written = revision;
+  else (void)unlink(tmp);
+}
+#endif
 
 #if defined(HBT_STORE_STARTUP_TRACE) && HBT_STORE_STARTUP_TRACE
 uint64_t monotonic_ms();
@@ -1577,6 +1617,11 @@ bool console_method_shape(MonoMethod *method) {
 }
 
 void console_log_hook(MonoString *message, int level, void *a, void *b) {
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+  if (message && g_mono.string_length && g_mono.string_chars &&
+      g_store_diagnostic_log.accept(g_mono.string_chars(message),
+                                    g_mono.string_length(message))) return;
+#endif
   // Handle known Store bridge markers before forwarding ordinary logs.
 #if defined(HBT_STORE_NATIVE_LOGIN) && HBT_STORE_NATIVE_LOGIN
   if (message && g_mono.string_length && g_mono.string_chars) {
@@ -2237,6 +2282,13 @@ void update_hook(MonoObject *instance) {
     defined(HBT_STORE_DIRECT_INSTALL_LIVE) && HBT_STORE_DIRECT_INSTALL_LIVE && \
     defined(HBT_STORE_NATIVE_SCENE_PROBE) && HBT_STORE_NATIVE_SCENE_PROBE
 void trace_public_store_scene_sampler(const char *stage, unsigned value = 0) {
+  static const char *failures[] = {"", "ui.pui_image_missing", "ui.application_class_missing",
+    "ui.update_method_missing", "ui.update_shape_unknown", "ui.update_compile_zero",
+    "ui.update_target_reject", "ui.clock_unavailable", "ui.detour_prepare_failed",
+    "ui.update_target_changed", "ui.update_trampoline_missing", "ui.detour_commit_failed"};
+  for (unsigned i = 1; i < sizeof(failures) / sizeof(failures[0]); ++i)
+    if (std::strcmp(stage, failures[i]) == 0) g_store_ui_arm_failure.store(i);
+  if (std::strcmp(stage, "ui.detour_committed") == 0) g_store_ui_arm_failure.store(0);
 #if defined(HBT_STORE_STARTUP_TRACE) && HBT_STORE_STARTUP_TRACE
   (void)append_startup_trace(stage, value);
 #else
@@ -2324,6 +2376,11 @@ void probe_public_focus_scene_target(pid_t pid) {
 // foreign Update patch instead of chaining an unknown HEN callback. The Store
 // visual hook remains available, while the scene snapshot stays unavailable.
 bool install_public_store_scene_sampler(pid_t pid) {
+  static std::mutex arm_mutex;
+  std::lock_guard<std::mutex> lock(arm_mutex);
+  if (g_store_ui_sampler_armed.load(std::memory_order_acquire)) return true;
+  g_store_ui_arm_attempts.fetch_add(1);
+  g_store_ui_last_arm_ms.store(monotonic_ms());
   MonoImage *pui = dll_image("Sce.PlayStation.PUI.dll");
   if (!pui) {
     trace_public_store_scene_sampler("ui.pui_image_missing");
@@ -2681,6 +2738,9 @@ void run_script_hook(MonoObject *executor, MonoObject *bundle) {
 #endif
 #endif
   if (probe_store) {
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+    (void)eval(executor, kStoreDiagnosticsScript, "kfc-store-diagnostics.js");
+#endif
 #if defined(HBT_STORE_DIRECT_INSTALL_LIVE) && HBT_STORE_DIRECT_INSTALL_LIVE
     g_store_install_observer_eval.store(0, std::memory_order_relaxed);
     g_store_install_observer_arm_eval.store(0, std::memory_order_relaxed);
@@ -3777,6 +3837,14 @@ void run_script_hook(MonoObject *executor, MonoObject *bundle) {
           g_store_search_executor_revision.load(std::memory_order_acquire),
           std::memory_order_release);
 #endif
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+    const bool diagnostics_sample_ok = eval(executor,
+        "(function(){var d=globalThis.__kfcStoreDiagnosticsV1;"
+        "if(!d)throw new Error('diagnostics-missing');d.sample();})()",
+        "kfc-store-diagnostics-sample.js");
+    LOG_INFO("Store diagnostics post-bundle sample eval=%d",
+             diagnostics_sample_ok ? 1 : 0);
+#endif
     g_store_executor_ready.store(true, std::memory_order_release);
   }
 #endif
@@ -4228,6 +4296,19 @@ bool write_store_direct_install_report(const std::string &numeric) {
           std::memory_order_acquire)) + "\nobserver_ready_eval=" +
       std::to_string(g_store_install_observer_ready_eval.load(
           std::memory_order_acquire)) + "\n" + numeric;
+#if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD && \
+    defined(HBT_STORE_NATIVE_SCENE_PROBE) && HBT_STORE_NATIVE_SCENE_PROBE
+  const uint64_t sampled = g_store_ui_last_sample_ms.load();
+  const uint64_t sampled_now = monotonic_ms();
+  body += "scene_sampler_armed=" + std::to_string(g_store_ui_sampler_armed.load() ? 1 : 0) +
+      "\nscene_arm_attempts=" + std::to_string(g_store_ui_arm_attempts.load()) +
+      "\nscene_arm_failure=" + std::to_string(g_store_ui_arm_failure.load()) +
+      "\nscene_samples=" + std::to_string(g_store_ui_sample_count.load()) +
+      "\nscene_store_samples=" + std::to_string(g_store_ui_store_samples.load()) +
+      "\nscene_last_kind=" + std::to_string(g_store_ui_last_kind.load()) +
+      "\nscene_read_failure=" + std::to_string(g_store_ui_read_failure.load()) +
+      "\nscene_sample_age_ms=" + std::to_string(sampled && sampled_now >= sampled ? sampled_now - sampled : UINT64_MAX) + "\n";
+#endif
   if (body.size() > 6144) return false;
   char tmp[] = "/user/data/KfcStoreProbe/direct-install.txt.XXXXXX";
   const int fd = mkstemp(tmp);
@@ -4790,16 +4871,24 @@ std::string scene_text(MonoString *managed) {
 // Only PUI.Application.Update may invoke this managed scene walk in a public
 // build. The worker and install dispatcher consume its expiring snapshot.
 [[maybe_unused]] bool read_current_nearest_app_scene(std::string &out) {
+  auto scene_read_failed = [](unsigned code) {
+#if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
+    g_store_ui_read_failure.store(code);
+#else
+    (void)code;
+#endif
+    return false;
+  };
   // Refuse a concurrent read without waiting on another thread. A managed
   // getter may itself need the UI thread to progress.
   static std::mutex scene_read_mutex;
   std::unique_lock<std::mutex> scene_lock(scene_read_mutex,
                                           std::try_to_lock);
-  if (!scene_lock.owns_lock()) return false;
+  if (!scene_lock.owns_lock()) return scene_read_failed(1);
   out.clear();
   if (!g_mono.object_to_string || !g_mono.attach || !g_mono.thread_current ||
       !g_mono.detach || !g_root || !g_mono.gchandle_new ||
-      !g_mono.gchandle_get_target || !g_mono.gchandle_free) return false;
+      !g_mono.gchandle_get_target || !g_mono.gchandle_free) return scene_read_failed(2);
   // The existing ShellUI worker is already attached. RunScript may also be
   // attached; detach only if this read attached it.
   struct ThreadGuard {
@@ -4813,41 +4902,44 @@ std::string scene_text(MonoString *managed) {
     guard.thread = g_mono.attach(g_root);
     guard.owned = guard.thread != nullptr;
   }
-  if (!guard.thread) return false;
+  if (!guard.thread) return scene_read_failed(3);
   MonoImage *pui = dll_image("Sce.PlayStation.PUI.dll");
   MonoClass *application = pui ?
       g_mono.klass(pui, "Sce.PlayStation.PUI", "Application") : nullptr;
-  if (!application) return false;
+  if (!application) return scene_read_failed(4);
   MonoMethod *instance = g_mono.method(application, "get_Instance", 0);
   MonoMethod *focused =
       g_mono.method(application, "get_FocusActiveScene", 0);
   if (!scene_getter_shape(instance, true) ||
-      !scene_getter_shape(focused, false)) return false;
+      !scene_getter_shape(focused, false)) return scene_read_failed(5);
   MonoObject *exception = nullptr;
   MonoObject *app = g_mono.invoke(instance, nullptr, nullptr, &exception);
-  if (exception || !app) return false;
+  if (exception || !app) return scene_read_failed(6);
   AppPin app_pin(g_mono.gchandle_new, g_mono.gchandle_get_target,
                  g_mono.gchandle_free);
   app = app_pin.pin(app);
-  if (!app) return false;
+  if (!app) return scene_read_failed(7);
   MonoObject *scene = g_mono.invoke(focused, app, nullptr, &exception);
-  if (exception || !scene) return false;
+  if (exception || !scene) return scene_read_failed(8);
   ScenePins scenes(g_mono.gchandle_new, g_mono.gchandle_get_target,
                    g_mono.gchandle_free);
-  if (!scenes.pin(scene)) return false;
+  if (!scenes.pin(scene)) return scene_read_failed(9);
   for (unsigned depth = 0; depth < 9; ++depth) {
     scene = scenes.at(depth);
-    if (!scene) return false;
+    if (!scene) return scene_read_failed(10);
     exception = nullptr;
     MonoString *managed = g_mono.object_to_string(scene, &exception);
-    if (exception) return false;
+    if (exception) return scene_read_failed(11);
     const std::string shown = scene_text(managed);
-    if (shown.empty()) return false;
+    if (shown.empty()) return scene_read_failed(12);
     if (shown.ends_with(" : AppScene")) {
       out = shown;
+#if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
+      g_store_ui_read_failure.store(0);
+#endif
       return true;
     }
-    if (depth == 8) return false;
+    if (depth == 8) return scene_read_failed(13);
     MonoClass *klass = g_mono.object_class(scene);
     MonoClassField *field = nullptr;
     for (unsigned base = 0; klass && base < 16; ++base) {
@@ -4855,16 +4947,16 @@ std::string scene_text(MonoString *managed) {
       if (field) break;
       klass = g_mono.parent(klass);
     }
-    if (!field) return false;
+    if (!field) return scene_read_failed(14);
     const std::string field_type = type_name(g_mono.field_type(field));
     if (field_type.find("Scene") == std::string::npos &&
-        field_type != "System.Object") return false;
+        field_type != "System.Object") return scene_read_failed(15);
     MonoObject *up = nullptr;
     g_mono.field_value(scene, field, &up);
-    if (!up) return false;
-    if (scenes.contains(up) || !scenes.pin(up)) return false;
+    if (!up) return scene_read_failed(16);
+    if (scenes.contains(up) || !scenes.pin(up)) return scene_read_failed(17);
   }
-  return false;
+  return scene_read_failed(18);
 }
 
 #if defined(HBT_STORE_INSTALL_EXPERIMENT) && HBT_STORE_INSTALL_EXPERIMENT
@@ -5244,6 +5336,15 @@ void keep_alive(bool allow_store_helper = false) {
 #endif
   STORE_STARTUP_TRACE("23_worker_loop_enter");
   for (;;) {
+#if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD && \
+    defined(HBT_STORE_DIRECT_INSTALL_LIVE) && HBT_STORE_DIRECT_INSTALL_LIVE && \
+    defined(HBT_STORE_NATIVE_SCENE_PROBE) && HBT_STORE_NATIVE_SCENE_PROBE
+    if (g_store_install_eval.load(std::memory_order_acquire) &&
+        homebrew_tab::should_retry_store_scene_sampler(g_store_ui_sampler_armed.load(),
+          g_store_ui_arm_attempts.load(), g_store_ui_arm_failure.load(),
+          g_store_ui_last_arm_ms.load(), monotonic_ms()))
+      (void)install_public_store_scene_sampler(getpid());
+#endif
 #if defined(HBT_STORE_DIRECT_INSTALL_LIVE) && HBT_STORE_DIRECT_INSTALL_LIVE
 #if !defined(HBT_STORE_PUBLIC_BUILD) || !HBT_STORE_PUBLIC_BUILD
     // Publish the native focused-app result from the existing ShellUI worker.
@@ -6454,6 +6555,9 @@ void keep_alive(bool allow_store_helper = false) {
     }
 #endif
     const uint64_t now = monotonic_ms();
+#if defined(HBT_STORE_DIAGNOSTICS) && HBT_STORE_DIAGNOSTICS
+    flush_store_diagnostics();
+#endif
 #if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD && \
     defined(HBT_STORE_FULL_VISUAL) && HBT_STORE_FULL_VISUAL
     if (allow_store_helper && g_store_notification_target && now) {
