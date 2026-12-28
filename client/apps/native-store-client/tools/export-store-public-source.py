@@ -53,7 +53,8 @@ def sources() -> list[Path]:
                          ".test." in source.name or ".spec." in source.name)):
                 add(source.relative_to(ROOT).as_posix())
 
-    for path in ("README.md", "NOTICE.md", "LICENSE", ".gitignore",
+    for path in ("README.md", "FIRMWARE_COMPATIBILITY.md", "NOTICE.md",
+                 "LICENSE", ".gitignore",
                  "apps/native-store-client/CMakeLists.txt"):
         add(path)
     add_tree("apps/native-store-client/cmake", {".cmake"})
@@ -84,13 +85,33 @@ def sources() -> list[Path]:
     for path in ("build-runtime.js", "full-overlay.js", "package.json",
                  "package-lock.json"):
         add(f"apps/kfc-store-ems/{path}")
-    for name in ("adapter", "bgs-adapter", "catalog-adapter",
-                 "navigation-adapter", "image-adapter", "utility-adapter",
-                 "search-back-adapter", "install-press-observer",
-                 "search-action-observer", "search-mailbox-client"):
-        add(f"apps/store-rnps-js-hook/{name}.js")
+    add_tree("apps/store-rnps-js-hook", {".js"})
+    for name in (
+        "test_store_bundle_support_report.cpp",
+        "test_store_launch_notification.cpp",
+        "test_store_runtime_family_route.cpp",
+        "test_store_runtime_family_public_state.cpp",
+    ):
+        add(f"apps/native-store-client/tests/{name}")
+    for name in (
+        "store-runtime-family-selector.test.js",
+        "store-runtime-family-status.test.js",
+        "store-family-bootstrap.test.js",
+        "runtime-action-handoff.test.js",
+        "native-delivery-runtime-real.test.js",
+        "legacy-runtime-companions.test.js",
+        "legacy-runtime-install.test.js",
+        "legacy-runtime-status-feed.test.js",
+    ):
+        add(f"apps/store-rnps-js-hook/tests/{name}")
+    add_tree("apps/store-rnps-probe", {".c", ".sh"})
+    add("apps/store-rnps-probe/README.md")
+    add("apps/native-store-client/tests/test_store_hbc_payload.cpp")
+    add("apps/native-store-client/tests/test_bgs_generic_shape.js")
+    add("apps/native-store-client/tests/test_store_status_original_log.js")
     add("scripts/prospero-lld-spawn.c")
     add("scripts/invoke-msys2.ps1")
+    add("scripts/read-store-runtime-family.py")
     return sorted(selected)
 
 

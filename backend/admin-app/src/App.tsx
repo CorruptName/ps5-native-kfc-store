@@ -363,7 +363,31 @@ function ConsoleAccess({ consoles, groups, refresh, reportError, reportNotice }:
 }) {
   const [draftGroups, setDraftGroups] = useState<StoreGroup[]>(groups?.items || []);
   const [busy, setBusy] = useState(false);
+  const [reportIp, setReportIp] = useState('');
+  const [collecting, setCollecting] = useState(false);
   useEffect(() => { setDraftGroups(groups?.items || []); }, [groups]);
+  async function collectReport(event: React.FormEvent) {
+    event.preventDefault(); setCollecting(true); reportError('');
+    try {
+      const { archive, availability } = await api.downloadCompatibilityReport(reportIp.trim());
+      const url = URL.createObjectURL(archive);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'NativeStore-compatibility-report.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+      const notices: Record<string, string> = {
+        complete: 'Compatibility report downloaded with both PS5 status files.',
+        partial: 'Report downloaded, but one PS5 status file was missing. Check report.json before sharing.',
+        'no-files': 'Report downloaded, but no PS5 status files exist yet. Open Store for 30 seconds, then collect again.',
+        'ftp-unavailable': 'Report downloaded, but PS5 FTP status files could not be read. Check FTP on port 2121, then collect again.',
+      };
+      reportNotice(notices[availability] || 'Compatibility report downloaded. Check report.json before sharing.');
+    } catch (cause) { reportError(message(cause)); }
+    finally { setCollecting(false); }
+  }
   async function saveConsole(consoleId: string, patch: Record<string, unknown>) {
     setBusy(true); reportError('');
     try { await api.updateConsole(consoleId, patch); await refresh(); reportNotice('Console access saved.'); }
@@ -387,6 +411,21 @@ function ConsoleAccess({ consoles, groups, refresh, reportError, reportNotice }:
       <ConsoleCard key={item.consoleId} item={item} groups={draftGroups} busy={busy}
         save={patch => void saveConsole(item.consoleId, patch)} />)}
       {!consoles.length && <div className="empty">No consoles have connected yet.</div>}</div></div>
+    <form className="surface-panel panel-pad stack" onSubmit={event => void collectReport(event)}>
+      <div className="panel-heading"><div><span className="eyebrow">FIRMWARE HELP</span>
+        <h2>Collect compatibility report</h2>
+        <p>If the original Store stays blank or says “Can't load,” open it for 30 seconds first.
+          Start FTP on your PS5, then enter its LAN IP below. This downloads a small status report;
+          it does not copy games or Store bundle files.</p></div></div>
+      <label className="field"><span>PS5 LAN IP address</span><input value={reportIp}
+        onChange={event => setReportIp(event.target.value)} inputMode="decimal"
+        placeholder="PS5 IP address" required /></label>
+      <div className="panel-actions"><button className="btn btn-primary btn-small"
+        disabled={collecting} type="submit">
+        {collecting ? 'Collecting…' : 'Download compatibility report'}</button></div>
+      <p className="hint">FTP uses port 2121. The ZIP contains validated status fields only.
+        Check report.json for missing files before sharing it.</p>
+    </form>
     <div className="surface-panel panel-pad"><div className="panel-heading"><div>
       <span className="eyebrow">ACCESS GROUPS</span><h2>Groups</h2>
       <p>Group permissions apply to consoles assigned above. A console needs Browse to connect; Download alone leaves it waiting.</p></div>

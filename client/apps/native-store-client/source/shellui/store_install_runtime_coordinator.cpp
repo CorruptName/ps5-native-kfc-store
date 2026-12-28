@@ -14,6 +14,15 @@ unsigned outcome_code(StoreInstallOutcome value) {
   return static_cast<unsigned>(value);
 }
 
+unsigned bounded_elapsed_ms(std::chrono::steady_clock::time_point start,
+                            std::chrono::steady_clock::time_point end) {
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
+          .count();
+  if (elapsed <= 0) return 0;
+  return elapsed >= 60000 ? 60000 : static_cast<unsigned>(elapsed);
+}
+
 std::string press_sequence_hex(std::uint64_t sequence) {
   static constexpr char digits[] = "0123456789abcdef";
   std::string value(16, '0');
@@ -55,6 +64,31 @@ bool transient_account_failure(const StoreResidentAccount &account) {
        account.reason == "console_unavailable");
 }
 
+constexpr auto max_admission_account_age = std::chrono::seconds(20);
+
+bool valid_console_identity(std::string_view value) {
+  if (value.size() != 36) return false;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+    const char c = value[i];
+    if ((dash && c != '-') || (!dash &&
+        !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))))
+      return false;
+  }
+  return true;
+}
+
+bool cacheable_account(const StoreResidentAccount &account,
+    std::chrono::steady_clock::time_point completed_at) {
+  const auto now = std::chrono::steady_clock::now();
+  return account.result == StoreResidentResult::ready &&
+      account.state == StoreAccountState::signed_in &&
+      valid_console_identity(account.console_id) &&
+      completed_at != std::chrono::steady_clock::time_point{} &&
+      completed_at <= now &&
+      now - completed_at <= max_admission_account_age;
+}
+
 } // namespace
 
 StoreInstallHistorySnapshot store_install_history_snapshot(
@@ -93,6 +127,14 @@ StoreInstallHistorySnapshot store_install_history_snapshot(
   return snapshot;
 }
 
+void StoreInstallRuntimeCoordinator::record_failed_queue_item_unsafe(
+    const StoreVerifiedInstallIntent &intent, std::string_view reason) {
+  if (!intent.sequence || intent.product_id.size() != 36) return;
+  failed_queue_items_.push_back({intent.product_id, intent.sequence,
+                                 std::string(reason)});
+  while (failed_queue_items_.size() > 16) failed_queue_items_.pop_front();
+}
+
 StoreInstallRuntimeCoordinator::StoreInstallRuntimeCoordinator(
     StoreResidentIo &io, StoreInstallForeground &foreground,
     StoreInstallConsentDialog &consent, StoreInstallBridge &bridge,
@@ -110,6 +152,32 @@ StoreInstallRuntimeCoordinator::StoreInstallRuntimeCoordinator(
 
 StoreInstallRuntimeCoordinator::~StoreInstallRuntimeCoordinator() {
   before_helper_stop();
+}
+
+void StoreInstallRuntimeCoordinator::observe_account_snapshot(
+    const StoreResidentAccount &account,
+    std::chrono::steady_clock::time_point completed_at) noexcept {
+  std::lock_guard<std::mutex> owner_lock(owner_mutex_);
+  std::lock_guard<std::mutex> report_lock(report_mutex_);
+  if (!cacheable_account(account, completed_at)) {
+    account_snapshot_ = {};
+    return;
+  }
+  if (!account_snapshot_.console_id.empty() &&
+      account_snapshot_.console_id != account.console_id) {
+    ++helper_generation_;
+    if (!helper_generation_) helper_generation_ = 1;
+  }
+  account_snapshot_ = {account.console_id, active_epoch_,
+                       helper_generation_, completed_at};
+}
+
+void StoreInstallRuntimeCoordinator::invalidate_account_snapshot() noexcept {
+  std::lock_guard<std::mutex> owner_lock(owner_mutex_);
+  std::lock_guard<std::mutex> report_lock(report_mutex_);
+  ++helper_generation_;
+  if (!helper_generation_) helper_generation_ = 1;
+  account_snapshot_ = {};
 }
 
 void StoreInstallRuntimeCoordinator::refresh_report_locked() {
@@ -152,7 +220,13 @@ void StoreInstallRuntimeCoordinator::refresh_status_script_unsafe() {
 }
 
 std::string StoreInstallRuntimeCoordinator::queue_status_fields_unsafe(
-    bool signed_in, bool current_store_scene) const {
+    bool signed_in, bool current_store_scene,
+    bool read_only_display_fallback) const {
+  // A status poll may lose the exact scene proof on a Store progress route.
+  // Keep that proof mandatory for opening the action gate below. The fallback
+  // only reveals an already verified native queue and press receipt.
+  const bool display_queue = signed_in &&
+      (current_store_scene || read_only_display_fallback);
   const bool open = signed_in && current_store_scene &&
 #if defined(HBT_STORE_PS5_PAD_EDGE) && HBT_STORE_PS5_PAD_EDGE
       pad_cross_.ready() &&
@@ -175,7 +249,7 @@ std::string StoreInstallRuntimeCoordinator::queue_status_fields_unsafe(
   std::string fields = ",\"queueOpen\":";
   fields += open ? "true" : "false";
   fields += ",\"queue\":[";
-  if (signed_in && current_store_scene) {
+  if (display_queue) {
     for (std::size_t i = 0; i < waiting_.size(); ++i) {
       if (i) fields += ',';
       fields += "{\"productId\":\"" + waiting_[i].product_id +
@@ -184,7 +258,7 @@ std::string StoreInstallRuntimeCoordinator::queue_status_fields_unsafe(
   }
   fields += ']';
   StoreInstallHistorySnapshot history;
-  if (signed_in && current_store_scene) {
+  if (display_queue) {
     const auto state = status_.state();
     const bool active_in_flight =
         state == StoreInstallUiState::dispatching ||
@@ -209,8 +283,19 @@ std::string StoreInstallRuntimeCoordinator::queue_status_fields_unsafe(
     fields += '\"' + id + '\"';
   }
   fields += ']';
+  fields += ",\"failedQueueItems\":[";
+  if (display_queue) {
+    for (const auto &failed : failed_queue_items_) {
+      if (fields.back() != '[') fields += ',';
+      fields += "{\"sequence\":\"" +
+          press_sequence_hex(failed.sequence) +
+          "\",\"productId\":\"" + failed.product_id +
+          "\",\"reason\":\"" + failed.reason + "\"}";
+    }
+  }
+  fields += ']';
   fields += ",\"pressReceipt\":";
-  if (signed_in && current_store_scene && press_receipt_sequence_ &&
+  if (display_queue && press_receipt_sequence_ &&
       press_receipt_state_ != PressReceiptState::none) {
     fields += "{\"sequence\":\"" +
         press_sequence_hex(press_receipt_sequence_) +
@@ -267,6 +352,16 @@ StoreInstallActivationOutcome StoreInstallRuntimeCoordinator::activate(
   StoreInstallRunScriptSnapshot prepared;
   prepared.bridge_epoch = arm.bridge_epoch;
   active_epoch_ = arm.bridge_epoch;
+  {
+    std::lock_guard<std::mutex> report_lock(report_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (!account_snapshot_.console_id.empty() &&
+        account_snapshot_.helper_generation == helper_generation_ &&
+        account_snapshot_.completed_at <= now &&
+        now - account_snapshot_.completed_at <= max_admission_account_age)
+      account_snapshot_.bridge_epoch = active_epoch_;
+    else account_snapshot_ = {};
+  }
   prepared.status_js = status_.script(true, true);
   if (prepared.status_js.size() >= 2 &&
       prepared.status_js.compare(prepared.status_js.size() - 2, 2, "};") == 0)
@@ -311,17 +406,6 @@ StoreInstallRuntimeCoordinator::pre_bgs_snapshot() const {
   return pre_bgs_;
 }
 
-bool StoreInstallRuntimeCoordinator::has_active_install_or_queue() const {
-  std::lock_guard<std::mutex> report_lock(report_mutex_);
-  const auto state = status_.state();
-  return !waiting_.empty() ||
-      state == StoreInstallUiState::dispatching ||
-      state == StoreInstallUiState::accepted ||
-      state == StoreInstallUiState::transferring ||
-      state == StoreInstallUiState::finalizing ||
-      state == StoreInstallUiState::uncertain;
-}
-
 void StoreInstallRuntimeCoordinator::note_observer_ready(bool ready) noexcept {
   std::lock_guard<std::mutex> owner_lock(owner_mutex_);
   std::lock_guard<std::mutex> report_lock(report_mutex_);
@@ -349,15 +433,13 @@ bool StoreInstallRuntimeCoordinator::observer_arm_delivery_ready(
   if (!epoch || epoch != active_epoch_ ||
       manual_reconciliation_required_.load(std::memory_order_acquire) ||
       !channel_.armed_for_epoch(epoch)) return false;
-  // Readiness from a later Store executor does not prove the original BGS
-  // owner received its poll. Keep the grant available for the same bounded
-  // 120-second activation window; every request still needs the native gates.
+  // A later Store executor may need this arm after the initial snapshot's
+  // 120-second setup window. Keep it available only while this exact helper
+  // epoch and press channel remain active; dispatch still needs fresh gates.
   std::lock_guard<std::mutex> report_lock(report_mutex_);
   const auto now = std::chrono::steady_clock::now();
-  return pre_bgs_.bridge_epoch == epoch &&
-      pre_bgs_at_ != std::chrono::steady_clock::time_point{} &&
-      pre_bgs_at_ <= now &&
-      now - pre_bgs_at_ <= std::chrono::seconds(120);
+  return store_install_arm_snapshot_current(epoch, active_epoch_,
+      pre_bgs_.bridge_epoch, pre_bgs_at_, now);
 }
 
 std::string StoreInstallRuntimeCoordinator::status_only_script(
@@ -370,6 +452,7 @@ std::string StoreInstallRuntimeCoordinator::status_only_script(
     return "globalThis.__kfcStoreInstallStateV1="
            "{state:'unavailable',queueOpen:false,queue:[],"
            "completedProductIds:[],reinstallableProductIds:[],"
+           "failedQueueItems:[],"
            "pressReceipt:null};";
   std::lock_guard<std::mutex> report_lock(report_mutex_);
   return status_script_;
@@ -385,11 +468,27 @@ std::string StoreInstallRuntimeCoordinator::status_only_json(
   signed_in = signed_in && pad_ready;
 #endif
   std::lock_guard<std::mutex> report_lock(report_mutex_);
+  const auto state = status_.state();
+  const bool active_job = active_epoch_ && !active_product_id_.empty() &&
+      (state == StoreInstallUiState::accepted ||
+       state == StoreInstallUiState::transferring ||
+       state == StoreInstallUiState::finalizing ||
+       state == StoreInstallUiState::uncertain);
+  // This nonce-bound endpoint is display-only. A progress route can fail the
+  // exact Store scene challenge even while KFCQS still proves an active job.
+  // Never use this fallback to expose ready or to admit another Install press.
+  const bool display_active_job = signed_in &&
+      !dispatch_status_unavailable_ && active_job;
+  const bool display_pending_queue = signed_in && active_epoch_ &&
+      !dispatch_status_unavailable_ && !waiting_.empty();
+  const bool display_queue = display_active_job || display_pending_queue;
   std::string json = dispatch_status_unavailable_ ?
       status_.status_json(false, false) :
-      status_.status_json(signed_in, current_store_scene);
+      status_.status_json(signed_in,
+          current_store_scene || display_active_job);
   json.pop_back();
-  json += queue_status_fields_unsafe(signed_in, current_store_scene);
+  json += queue_status_fields_unsafe(signed_in, current_store_scene,
+                                     display_queue);
   json += '}';
   return json;
 }
@@ -405,6 +504,7 @@ void *StoreInstallRuntimeCoordinator::thread_entry(void *value) noexcept {
 void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
   const auto epoch = bridge_.epoch();
   if (!epoch || !channel_.armed_for_epoch(epoch)) return;
+  std::chrono::steady_clock::time_point next_preflight_retry_at{};
   bool baseline_pending = false;
   {
     std::lock_guard<std::mutex> lock(report_mutex_);
@@ -464,15 +564,6 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
       consecutive_unpropagated_baselines = 0;
       return;
     }
-    if (bridge_.pending_reconciliation() &&
-        reply.result == StoreResidentResult::ready && reply.ready &&
-        reply.install_enabled && reply.state == "uncertain" &&
-        reply.product_id == active_product_id_) {
-      // The helper knows which job is uncertain, but has not yet observed
-      // fresh native activity. Keep polling without resubmitting KFCQI.
-      consecutive_unpropagated_baselines = 0;
-      return;
-    }
     // A newly accepted KFCQI can precede KFCQS's transition from the last
     // proven baseline (idle or a previous completed/failed job). The old
     // baseline is not proof of this job's outcome, but it is safe to wait
@@ -493,19 +584,66 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
     if (channel_.wait_for_pending(std::chrono::milliseconds(250))) {
       StoreVerifiedInstallIntent intent;
       std::uint64_t handled_sequence = 0;
-      if (channel_.capture_pending_intent(io_, bridge_, corroborator_, intent,
-                                          &handled_sequence)) {
+      bool title_cache_hit = false;
+      const auto capture_started = std::chrono::steady_clock::now();
+      const bool captured = channel_.capture_pending_intent(io_, bridge_,
+          corroborator_, intent, &handled_sequence, &title_cache_hit);
+      const unsigned capture_ms = bounded_elapsed_ms(capture_started,
+          std::chrono::steady_clock::now());
+      if (captured) {
         if (stop_.load(std::memory_order_acquire) ||
             !channel_.armed_for_epoch(epoch)) {
           bridge_.forget_admitted(intent.sequence);
           continue;
         }
-        const auto account = fetch_store_account_state(io_);
+        const auto account_started = std::chrono::steady_clock::now();
+        StoreResidentAccount account;
+        bool cached_account = false;
+        {
+          std::lock_guard<std::mutex> lock(report_mutex_);
+          const auto now = std::chrono::steady_clock::now();
+          if (account_snapshot_.bridge_epoch == epoch &&
+              account_snapshot_.helper_generation == helper_generation_ &&
+              valid_console_identity(account_snapshot_.console_id) &&
+              account_snapshot_.completed_at !=
+                  std::chrono::steady_clock::time_point{} &&
+              account_snapshot_.completed_at <= now &&
+              now - account_snapshot_.completed_at <=
+                  max_admission_account_age) {
+            account.result = StoreResidentResult::ready;
+            account.state = StoreAccountState::signed_in;
+            account.console_id = account_snapshot_.console_id;
+            cached_account = true;
+          }
+        }
+        if (!cached_account) {
+          account = fetch_store_account_state(io_);
+          const auto completed_at = std::chrono::steady_clock::now();
+          std::lock_guard<std::mutex> lock(report_mutex_);
+          if (cacheable_account(account, completed_at) &&
+              active_epoch_ == epoch) {
+            if (!account_snapshot_.console_id.empty() &&
+                account_snapshot_.console_id != account.console_id) {
+              ++helper_generation_;
+              if (!helper_generation_) helper_generation_ = 1;
+            }
+            account_snapshot_ = {account.console_id, epoch,
+                                 helper_generation_, completed_at};
+          } else account_snapshot_ = {};
+        }
+        const unsigned account_ms = bounded_elapsed_ms(account_started,
+            std::chrono::steady_clock::now());
         bool kept = false;
         const auto intent_sequence = intent.sequence;
         {
           std::lock_guard<std::mutex> dispatch_gate(dispatch_gate_mutex_);
           std::lock_guard<std::mutex> lock(report_mutex_);
+          last_queue_capture_ms_ = capture_ms;
+          last_queue_account_ms_ = account_ms;
+          last_queue_title_cache_hit_ = title_cache_hit;
+          last_queue_account_cache_hit_ = cached_account;
+          queue_title_cache_hits_ += title_cache_hit;
+          queue_account_cache_hits_ += cached_account;
           const bool active_failed_terminal =
               status_.state() == StoreInstallUiState::failed &&
               status_.native_terminal_proven();
@@ -557,6 +695,11 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
         // read-only receipt lets the exact Store press release its UI pending
         // state without inferring rejection from a timeout.
         std::lock_guard<std::mutex> lock(report_mutex_);
+        last_queue_capture_ms_ = capture_ms;
+        last_queue_account_ms_ = 0;
+        last_queue_title_cache_hit_ = title_cache_hit;
+        last_queue_account_cache_hit_ = false;
+        queue_title_cache_hits_ += title_cache_hit;
         press_receipt_sequence_ = handled_sequence;
         press_receipt_state_ = PressReceiptState::rejected;
         refresh_report_unsafe();
@@ -597,6 +740,17 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
           helper.reinstallable_product_ids : std::vector<std::string>{};
       if (!terminal_session || pending_reconciliation) {
         status_.observe_status(helper, bridge_);
+        if (manual_reconciliation_required_.load(
+                std::memory_order_acquire) &&
+            status_.reconciled_from_status()) {
+          // The broker matched the live native content ID and the exact
+          // synthetic Store product after the KFCQI reply was lost. This
+          // clears only the uncertainty freeze; the first install remains
+          // pending until its native terminal status is proven.
+          queue_frozen_ = false;
+          manual_reconciliation_required_.store(false,
+                                                std::memory_order_release);
+        }
         reconcile_status_failure(helper);
         if (status_.native_terminal_proven() &&
             !bridge_.pending_reconciliation()) {
@@ -644,7 +798,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
             completed_products_.end();
       }
     }
-    if (next.product_id.empty() ||
+    if (next.product_id.empty() || now < next_preflight_retry_at ||
         stop_.load(std::memory_order_acquire) ||
         !dispatch_foreground_.is_current_store()) continue;
     const auto account = fetch_store_account_state(io_);
@@ -658,6 +812,13 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
       // fresh signed-in identity is still mandatory before KFCQI.
       if (transient_account_failure(account)) continue;
       std::lock_guard<std::mutex> lock(report_mutex_);
+      if (!waiting_.empty() && waiting_.front().sequence == next.sequence) {
+        waiting_.pop_front();
+        bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "account_changed");
+        if (press_receipt_sequence_ == next.sequence)
+          press_receipt_state_ = PressReceiptState::rejected;
+      }
       queue_frozen_ = true;
       refresh_report_unsafe();
       continue;
@@ -678,6 +839,13 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
         !before.install_enabled ||
         before.state != expected_baseline) {
       std::lock_guard<std::mutex> lock(report_mutex_);
+      if (!waiting_.empty() && waiting_.front().sequence == next.sequence) {
+        waiting_.pop_front();
+        bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "native_state_changed");
+        if (press_receipt_sequence_ == next.sequence)
+          press_receipt_state_ = PressReceiptState::rejected;
+      }
       queue_frozen_ = true;
       refresh_report_unsafe();
       continue;
@@ -692,6 +860,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
       if (!waiting_.empty() && waiting_.front().sequence == next.sequence) {
         waiting_.pop_front();
         bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "product_absent");
         if (press_receipt_sequence_ == next.sequence)
           press_receipt_state_ = PressReceiptState::rejected;
         reinstallable_products_ = before.reinstallable_product_ids;
@@ -722,6 +891,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
         if (!waiting_.empty() && waiting_.front().sequence == next.sequence) {
           waiting_.pop_front();
           bridge_.forget_admitted(next.sequence);
+          record_failed_queue_item_unsafe(next, "product_absent");
           if (press_receipt_sequence_ == next.sequence)
             press_receipt_state_ = PressReceiptState::rejected;
           reinstallable_products_.erase(
@@ -750,6 +920,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
       waiting_.pop_front();
       if (previous_terminal && !status_.begin_next_job(bridge_)) {
         bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "native_state_changed");
         if (press_receipt_sequence_ == next.sequence)
           press_receipt_state_ = PressReceiptState::rejected;
         queue_frozen_ = true;
@@ -758,6 +929,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
       }
       if (retry_after_rejection && !status_.begin_retry_job(bridge_)) {
         bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "native_state_changed");
         if (press_receipt_sequence_ == next.sequence)
           press_receipt_state_ = PressReceiptState::rejected;
         queue_frozen_ = true;
@@ -766,6 +938,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
       }
       if (!status_.begin_dispatch(next.product_id, bridge_)) {
         bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "native_state_changed");
         if (press_receipt_sequence_ == next.sequence)
           press_receipt_state_ = PressReceiptState::rejected;
         queue_frozen_ = true;
@@ -783,9 +956,11 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
     }
     write_store_install_phase(6);
     StoreInstallDiagnostic diagnostic;
+    bool retryable_preflight = false;
     const auto outcome = bridge_.request_admitted_install(io_, next,
                                                            corroborator_,
-                                                           &diagnostic);
+                                                           &diagnostic,
+                                                           &retryable_preflight);
     write_store_install_phase(7);
     if (!bridge_.epoch()) channel_.disarm();
     dispatch_gate.unlock();
@@ -793,6 +968,24 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
         fetch_store_resident_status(io_) : StoreResidentStatus{};
     {
       std::lock_guard<std::mutex> lock(report_mutex_);
+      if (retryable_preflight && bridge_.epoch() == epoch &&
+          channel_.armed_for_epoch(epoch) &&
+          !stop_.load(std::memory_order_acquire)) {
+        // A network outage during either fresh KFCQR read has not consumed
+        // KFCQI. Restore the admitted item and retry read-only preflight;
+        // never replay the physical press or claim a definitive failure.
+        status_ = std::move(status_before_dispatch);
+        active_product_id_ = std::move(active_product_before_dispatch);
+        active_console_id_ = std::move(active_console_before_dispatch);
+        reinstallable_products_ = std::move(reinstallable_before_dispatch);
+        terminal_at_ = terminal_before_dispatch;
+        waiting_.push_front(std::move(next));
+        dispatch_status_unavailable_ = true;
+        next_preflight_retry_at = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(2);
+        refresh_report_unsafe();
+        continue;
+      }
       event_ = {};
       event_.valid = true;
       event_.outcome = outcome;
@@ -809,6 +1002,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
           channel_.armed_for_epoch(epoch);
       if (refused_before_submission) {
         bridge_.forget_admitted(next.sequence);
+        record_failed_queue_item_unsafe(next, "title_or_scene_changed");
         if (press_receipt_sequence_ == next.sequence)
           press_receipt_state_ = PressReceiptState::rejected;
         status_ = std::move(status_before_dispatch);
@@ -826,6 +1020,7 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
         // No native submission occurred. Preserve the recovered display
         // state and let the next verified intent proceed.
       } else if (outcome == StoreInstallOutcome::rejected) {
+        record_failed_queue_item_unsafe(next, "native_rejected");
         // The helper explicitly rejected this action before accepting a
         // native install. Its one-use challenge is spent, but the session
         // key and observer remain valid for a fresh user press.
@@ -833,13 +1028,12 @@ void StoreInstallRuntimeCoordinator::run_dispatch() noexcept {
         active_console_id_.clear();
         terminal_at_ = {};
       }
-      else if (outcome != StoreInstallOutcome::uncertain) {
+      else {
         queue_frozen_ = true;
         manual_reconciliation_required_.store(true,
                                               std::memory_order_release);
       }
       if (outcome != StoreInstallOutcome::accepted &&
-          outcome != StoreInstallOutcome::uncertain &&
           status_.state() == StoreInstallUiState::uncertain) {
         queue_frozen_ = true;
         manual_reconciliation_required_.store(true,
@@ -946,7 +1140,19 @@ std::string StoreInstallRuntimeCoordinator::numeric_report() const {
       "\ncoordinator_press_receipt_sequence=" +
           std::to_string(press_receipt_sequence_) +
       "\ncoordinator_press_receipt_state=" +
-          std::to_string(static_cast<unsigned>(press_receipt_state_)) + "\n";
+          std::to_string(static_cast<unsigned>(press_receipt_state_)) +
+      "\ncoordinator_last_queue_capture_ms=" +
+          std::to_string(last_queue_capture_ms_) +
+      "\ncoordinator_last_queue_account_ms=" +
+          std::to_string(last_queue_account_ms_) +
+      "\ncoordinator_last_queue_title_cache_hit=" +
+          std::to_string(last_queue_title_cache_hit_) +
+      "\ncoordinator_last_queue_account_cache_hit=" +
+          std::to_string(last_queue_account_cache_hit_) +
+      "\ncoordinator_queue_title_cache_hits=" +
+          std::to_string(queue_title_cache_hits_) +
+      "\ncoordinator_queue_account_cache_hits=" +
+          std::to_string(queue_account_cache_hits_) + "\n";
 }
 
 bool StoreInstallRuntimeCoordinator::private_key_pending() const {
@@ -982,8 +1188,17 @@ void StoreInstallRuntimeCoordinator::shutdown_locked() noexcept {
     terminal_at_ = {};
     queue_frozen_ = false;
     dispatch_status_unavailable_ = false;
+    account_snapshot_ = {};
+    ++helper_generation_;
+    if (!helper_generation_) helper_generation_ = 1;
     press_receipt_sequence_ = 0;
     press_receipt_state_ = PressReceiptState::none;
+    last_queue_capture_ms_ = 0;
+    last_queue_account_ms_ = 0;
+    last_queue_title_cache_hit_ = false;
+    last_queue_account_cache_hit_ = false;
+    queue_title_cache_hits_ = 0;
+    queue_account_cache_hits_ = 0;
     event_ = {};
     pre_bgs_ = {};
     pre_bgs_at_ = {};

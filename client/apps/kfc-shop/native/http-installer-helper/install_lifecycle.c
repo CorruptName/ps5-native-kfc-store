@@ -78,14 +78,19 @@ int kfc_install_query_status(kfc_install_lifecycle_t *lifecycle,
 int kfc_install_submit(kfc_install_lifecycle_t *lifecycle,
                        const char *url, const char *name,
                        const char *expected_content_id,
+                       const char *attempt_id,
                        enum kfc_title_presence before_install,
                        kfc_install_by_package_fn install_by_package,
                        kfc_get_install_status_fn get_status,
                        char returned_content_id[48]) {
-    if (!lifecycle || !url || !name || !expected_content_id ||
+    if (!lifecycle || !url || !name || !expected_content_id || !attempt_id ||
         !install_by_package || !get_status || !returned_content_id ||
         strlen(url) > KFC_URL_MAX || strlen(name) > KFC_NAME_MAX ||
-        strlen(expected_content_id) >= 48) return -1;
+        strlen(expected_content_id) >= 48 ||
+        (attempt_id[0] && strlen(attempt_id) != 32)) return -1;
+    for (size_t i = 0; attempt_id[0] && i < 32; ++i)
+        if (!((attempt_id[i] >= '0' && attempt_id[i] <= '9') ||
+              (attempt_id[i] >= 'a' && attempt_id[i] <= 'f'))) return -1;
     returned_content_id[0] = 0;
     if (lifecycle->active) {
         app_install_status_t status;
@@ -98,6 +103,7 @@ int kfc_install_submit(kfc_install_lifecycle_t *lifecycle,
     strcpy(attempt->url, url);
     strcpy(attempt->name, name);
     strcpy(attempt->expected_content_id, expected_content_id);
+    strcpy(attempt->attempt_id, attempt_id);
     attempt->before_install = before_install;
     attempt->metadata = (pkg_metadata_t){
         attempt->url, "", "", "", attempt->name, "", 0, 0, {0}

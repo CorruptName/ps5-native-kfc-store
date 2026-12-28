@@ -3,3 +3,9 @@
 **/.cache/
 *.log
 *.tsbuildinfo
+# Never commit captured console Store bundles
+**/KfcStoreRnpsProbe/
+*.hbc
+*.rambundle
+NPXS40047-*.js
+*.ps.bundle

@@ -234,9 +234,11 @@ bool StorePressMessageChannel::capture_pending_intent(
     StoreResidentIo &io, StoreInstallBridge &bridge,
     StorePressNativeCorroborator &native,
     StoreVerifiedInstallIntent &intent,
-    std::uint64_t *handled_sequence) {
+    std::uint64_t *handled_sequence,
+    bool *authenticated_title_cache_hit) {
   intent = {};
   if (handled_sequence) *handled_sequence = 0;
+  if (authenticated_title_cache_hit) *authenticated_title_cache_hit = false;
   Ticket ticket;
   std::string executor;
   {
@@ -255,16 +257,25 @@ bool StorePressMessageChannel::capture_pending_intent(
   std::string title;
   int user_id = -1;
   write_store_install_phase(1);
-  const bool corroborated = native.corroborate_queued_intent(id,
-      ticket.epoch, ticket.sequence, ticket.observed_at, title, user_id);
+  const bool cached_title = bridge.authenticated_cached_title(id,
+      ticket.epoch, title);
+  // Once a title cache hit consumes a physical edge, a failed native check
+  // must reject this marker. It cannot fall back to another prompt or reuse
+  // the same Cross for a network read.
+  const bool corroborated = cached_title ?
+      native.corroborate_cached_queued_intent(id, ticket.epoch,
+          ticket.sequence, ticket.observed_at, title, user_id) :
+      native.corroborate_queued_intent(id, ticket.epoch,
+          ticket.sequence, ticket.observed_at, title, user_id);
+  if (authenticated_title_cache_hit)
+    *authenticated_title_cache_hit = cached_title && corroborated;
   bool still_armed = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     still_armed = armed_ && dispatching_ && epoch_ == ticket.epoch;
   }
   bool admitted = false;
-  if (corroborated && still_armed && native.recheck_current_store() &&
-      bridge.refresh_authenticated_projection(io)) {
+  if (corroborated && still_armed && native.recheck_current_store()) {
     const std::string detail = StoreInstallBridge::detail_view_id(id);
     const std::string component = StoreInstallBridge::install_component_id(id);
     const std::string confirmation =
@@ -284,7 +295,18 @@ bool StorePressMessageChannel::capture_pending_intent(
     press.bridge_epoch = ticket.epoch;
     press.native_press_sequence = ticket.sequence;
     press.observed_at = std::chrono::steady_clock::now();
+    // The bridge already holds an authenticated projection with its own
+    // bounded freshness and exact product checks. Most queue presses happen
+    // while another package is downloading; avoid making the click wait for
+    // another helper/backend projection request when that proof is current.
+    // A stale or missing product gets one fresh lookup, and final KFCQI
+    // dispatch always revalidates the projection again.
     admitted = bridge.admit_verified_press(press);
+    if (!admitted && bridge.refresh_authenticated_projection(io) &&
+        native.recheck_current_store()) {
+      press.observed_at = std::chrono::steady_clock::now();
+      admitted = bridge.admit_verified_press(press);
+    }
     if (admitted) {
       intent.product_id = id;
       intent.title = std::move(title);

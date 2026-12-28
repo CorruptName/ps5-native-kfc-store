@@ -192,9 +192,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const json = (body: unknown) => JSON.stringify(body);
+async function downloadCompatibilityReport(ps5Ip: string): Promise<{
+  archive: Blob; availability: string;
+}> {
+  const token = getToken();
+  const response = await fetch('/api/admin/compatibility-report', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: json({ ps5Ip }),
+  });
+  if (!response.ok) {
+    const detail: { error?: string } = await response.json().catch(() => ({}));
+    throw new ApiError(detail.error || `Report failed (${response.status})`, response.status);
+  }
+  return { archive: await response.blob(),
+    availability: response.headers.get('X-Native-Report-Status') || 'unknown' };
+}
 export const api = {
   adminLogin: (password: string) => request<{ token: string; expiresAt: string }>(
     '/api/admin/login', { method: 'POST', body: json({ password }) }),
+  downloadCompatibilityReport,
   setupStatus: () => request<SetupStatus>('/api/admin/setup/status'),
   nativeStoreLayout: () => request<NativeStoreLayoutResponse>('/api/admin/native-store/layout'),
   nativeStoreLayoutHistory: () => request<NativeStoreLayoutHistory>('/api/admin/native-store/layout/history'),

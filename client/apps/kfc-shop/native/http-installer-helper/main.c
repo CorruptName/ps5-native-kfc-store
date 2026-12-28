@@ -25,7 +25,7 @@
 
 #define KFC_HELPER_PORT 19178
 #define KFC_HELPER_VERSION 2
-#define KFC_STATUS_LAYOUT_VERSION 3
+#define KFC_STATUS_LAYOUT_VERSION 4
 #define KFC_REQUEST_MAX 4096
 extern int sceNetInit(void);
 extern int sceNetCtlInit(void);
@@ -145,6 +145,8 @@ static void handle_client(int fd) {
         json_object_set_new(reply, "cancelPending", json_boolean(install_lifecycle.cancel_pending != 0));
         json_object_set_new(reply, "contentId", json_string(install_lifecycle.current ?
             install_lifecycle.current->info.content_id : ""));
+        json_object_set_new(reply, "attemptId", json_string(install_lifecycle.current ?
+            install_lifecycle.current->attempt_id : ""));
         json_object_set_new(reply, "initResult", json_integer(appinst_result));
         json_object_set_new(reply, "nativeAttemptCount",
                             json_integer(install_lifecycle.native_attempt_count));
@@ -215,15 +217,29 @@ static void handle_client(int fd) {
         json_t *url_value = json_object_get(body, "url");
         json_t *name_value = json_object_get(body, "contentName");
         json_t *id_value = json_object_get(body, "contentId");
+        json_t *attempt_value = json_object_get(body, "attemptId");
         const char *url = json_is_string(url_value) ? json_string_value(url_value) : NULL;
         const char *name = json_is_string(name_value) ? json_string_value(name_value) : NULL;
         const char *expected = json_is_string(id_value) ? json_string_value(id_value) : NULL;
+        const char *attempt_id = attempt_value ?
+            (json_is_string(attempt_value) ?
+                json_string_value(attempt_value) : NULL) : "";
+        int attempt_valid = attempt_id && (!attempt_value ||
+            (json_string_length(attempt_value) == 32 &&
+             strlen(attempt_id) == 32));
+        if (attempt_valid && attempt_value) for (size_t i = 0; i < 32; ++i)
+            if (!((attempt_id[i] >= '0' && attempt_id[i] <= '9') ||
+                  (attempt_id[i] >= 'a' && attempt_id[i] <= 'f'))) {
+                attempt_valid = 0;
+                break;
+            }
         if (!url || !kfc_allowed_ticket_url(url) || !name || !*name ||
             json_string_length(name_value) > KFC_NAME_MAX ||
             json_string_length(name_value) != strlen(name) ||
             (id_value && (!expected || json_string_length(id_value) >= 48 ||
                           json_string_length(id_value) != strlen(expected))) ||
-            json_object_size(body) != (id_value ? 4U : 3U)) {
+            !attempt_valid || json_object_size(body) !=
+                (id_value ? 4U : 3U) + (attempt_value ? 1U : 0U)) {
             error_reply(fd, "Invalid KFC package ticket or name", -1);
         } else if (appinst_result != 0) {
             error_reply(fd, "PS5 install service unavailable", appinst_result);
@@ -240,7 +256,8 @@ static void handle_client(int fd) {
             }
             char returned_content_id[48];
             int result = kfc_install_submit(&install_lifecycle, url, name,
-                                            verified_expected, before_install,
+                                            verified_expected, attempt_id,
+                                            before_install,
                                             sceAppInstUtilInstallByPackage,
                                             sceAppInstUtilGetInstallStatus,
                                             returned_content_id);

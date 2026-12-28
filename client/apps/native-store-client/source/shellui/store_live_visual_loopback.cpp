@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "store_live_visual_loopback.hpp"
 
+#include "onion_cjson.hpp"
+
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <set>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -18,6 +23,9 @@ namespace {
 constexpr std::size_t max_request = 4096;
 constexpr std::size_t max_query_suffix = 128;
 constexpr auto max_client_work = std::chrono::milliseconds(350);
+constexpr int public_feed_backlog = 16;
+constexpr unsigned public_burst_limit = 4;
+constexpr auto public_burst_budget = std::chrono::milliseconds(100);
 
 void scrub(char *value, std::size_t size) {
   volatile char *bytes = value;
@@ -88,7 +96,8 @@ std::string http_response(int status, std::string_view reason,
 
 std::string form_status_json(const StoreLoginFormStatus &status,
                              std::string_view account_state_json,
-                             std::string_view install_arm_json) {
+                             std::string_view install_arm_json,
+                             std::string_view queue_state_json) {
   const char *phase = "idle";
   switch (status.phase) {
     case StoreLoginFormPhase::idle: break;
@@ -130,7 +139,8 @@ std::string form_status_json(const StoreLoginFormStatus &status,
       (status.signed_out ? "true" : "false") +
       ",\"phase\":\"" + phase + "\",\"message\":\"" + message +
       "\",\"account\":" + std::string(account_state_json) +
-      ",\"installArm\":" + std::string(install_arm_json) + "}";
+      ",\"installArm\":" + std::string(install_arm_json) +
+      ",\"queue\":" + std::string(queue_state_json) + "}";
 }
 
 bool safe_public_account_json(std::string_view value) {
@@ -164,11 +174,91 @@ bool safe_public_account_json(std::string_view value) {
   return true;
 }
 
+unsigned object_fields(const cJSON *object) {
+  unsigned count = 0;
+  for (const cJSON *item = object ? object->child : nullptr;
+       item; item = item->next) ++count;
+  return count;
+}
+
+bool public_integer(const cJSON *value, double maximum) {
+  return cJSON_IsNumber(value) && std::isfinite(value->valuedouble) &&
+      value->valuedouble >= 0 && value->valuedouble <= maximum &&
+      std::trunc(value->valuedouble) == value->valuedouble;
+}
+
+bool public_product_id(const char *id) {
+  constexpr std::string_view prefix = "KF0000-KFCB00000_00-";
+  if (!id) return false;
+  const std::string_view value(id);
+  return value.size() == prefix.size() + 16 &&
+      value.starts_with(prefix) &&
+      std::all_of(value.begin() + prefix.size(), value.end(),
+          [](char ch) { return (ch >= '0' && ch <= '9') ||
+                                (ch >= 'A' && ch <= 'F'); });
+}
+
+bool safe_public_queue_json(std::string_view value) {
+  if (value == "null") return true;
+  if (value.size() > 16 * 1024 || value.size() < 2) return false;
+  onion_cjson::Root root(value.data(), value.size());
+  if (!root || !cJSON_IsObject(root.get()) ||
+      object_fields(root.get()) != 5) return false;
+  const cJSON *version = cJSON_GetObjectItemCaseSensitive(root.get(), "version");
+  const cJSON *online = cJSON_GetObjectItemCaseSensitive(root.get(), "online");
+  const cJSON *truncated = cJSON_GetObjectItemCaseSensitive(root.get(), "truncated");
+  const cJSON *unmapped = cJSON_GetObjectItemCaseSensitive(root.get(), "unmappedCount");
+  const cJSON *items = cJSON_GetObjectItemCaseSensitive(root.get(), "items");
+  if (!public_integer(version, 1) || version->valuedouble != 1 ||
+      !cJSON_IsBool(online) || !cJSON_IsBool(truncated) ||
+      !public_integer(unmapped, 1000) || !cJSON_IsArray(items) ||
+      cJSON_GetArraySize(items) > 50) return false;
+  constexpr std::string_view phases[] = {
+      "queued", "downloading", "installing", "canceling", "submitted",
+      "completed", "failed", "canceled"};
+  for (const cJSON *item = items->child; item; item = item->next) {
+    if (!cJSON_IsObject(item) || object_fields(item) != 6) return false;
+    const cJSON *product = cJSON_GetObjectItemCaseSensitive(item, "productId");
+    const cJSON *phase = cJSON_GetObjectItemCaseSensitive(item, "phase");
+    const cJSON *bytes = cJSON_GetObjectItemCaseSensitive(item, "bytes");
+    const cJSON *total = cJSON_GetObjectItemCaseSensitive(item, "total");
+    const cJSON *progress = cJSON_GetObjectItemCaseSensitive(item, "progress");
+    const cJSON *stalled = cJSON_GetObjectItemCaseSensitive(item, "stalled");
+    if (!cJSON_IsString(product) || !public_product_id(product->valuestring) ||
+        !cJSON_IsString(phase) || !phase->valuestring ||
+        std::find(std::begin(phases), std::end(phases),
+            std::string_view(phase->valuestring)) == std::end(phases) ||
+        !public_integer(bytes, 9007199254740991.0) ||
+        !public_integer(total, 9007199254740991.0) ||
+        bytes->valuedouble > total->valuedouble ||
+        !public_integer(progress, 100) || !cJSON_IsBool(stalled))
+      return false;
+  }
+  return true;
+}
+
+bool safe_public_saved_json(std::string_view value) {
+  if (value == "null") return true;
+  if (value.size() > 16 * 1024 || value.size() < 2) return false;
+  onion_cjson::Root root(value.data(), value.size());
+  if (!root || !cJSON_IsObject(root.get()) ||
+      object_fields(root.get()) != 2) return false;
+  const cJSON *version = cJSON_GetObjectItemCaseSensitive(root.get(), "version");
+  const cJSON *items = cJSON_GetObjectItemCaseSensitive(root.get(), "items");
+  if (!public_integer(version, 1) || version->valuedouble != 1 ||
+      !cJSON_IsArray(items) || cJSON_GetArraySize(items) > 200) return false;
+  std::set<std::string> unique;
+  for (const cJSON *item = items->child; item; item = item->next)
+    if (!cJSON_IsString(item) || !public_product_id(item->valuestring) ||
+        !unique.insert(item->valuestring).second) return false;
+  return true;
+}
+
 bool send_bounded(int fd, std::string_view response,
-                  std::chrono::steady_clock::time_point start) {
+                  std::chrono::steady_clock::time_point deadline) {
   std::size_t sent = 0;
   while (sent < response.size()) {
-    if (std::chrono::steady_clock::now() - start > max_client_work)
+    if (std::chrono::steady_clock::now() >= deadline)
       return false;
     // A cancelled Store fetch must never raise SIGPIPE in ShellUI.
     const ssize_t count = send(fd, response.data() + sent,
@@ -186,11 +276,15 @@ StoreLiveVisualLoopbackListener::~StoreLiveVisualLoopbackListener() { stop(); }
 
 bool StoreLiveVisualLoopbackListener::start(std::string_view nonce,
                                            std::uint16_t port,
-                                           bool status_only) {
+                                           bool status_only,
+                                           void (*checkpoint)(const char *),
+                                           bool public_feed) {
   if (active() || nonce.size() != 32) return false;
   for (unsigned char ch : nonce)
     if (!lower_hex(ch)) return false;
+  if (checkpoint) checkpoint("listener_socket_start");
   const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (checkpoint) checkpoint("listener_socket_done");
   if (fd < 0) return false;
   int opt = 1;
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -201,26 +295,40 @@ bool StoreLiveVisualLoopbackListener::start(std::string_view nonce,
   address.sin_family = AF_INET;
   address.sin_port = htons(port);
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (checkpoint) checkpoint("listener_bind_start");
+  // The runtime-family feed multiplexes public, account-arm, and install
+  // status fetches. Keep their short startup burst queued while the single
+  // ShellUI worker services each connection; other listeners keep backlog 1.
+  const int backlog = public_feed ? public_feed_backlog : 1;
   if (bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
-      listen(fd, 1) != 0) {
+      listen(fd, backlog) != 0) {
+    if (checkpoint) checkpoint("listener_bind_failed");
     (void)close(fd);
     return false;
   }
+  if (checkpoint) checkpoint("listener_bind_done");
+  if (checkpoint) checkpoint("listener_fcntl_start");
   const int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    if (checkpoint) checkpoint("listener_fcntl_failed");
     (void)close(fd);
     return false;
   }
+  if (checkpoint) checkpoint("listener_fcntl_done");
+  if (checkpoint) checkpoint("listener_name_start");
   socklen_t size = sizeof(address);
   if (getsockname(fd, reinterpret_cast<sockaddr *>(&address), &size) != 0) {
+    if (checkpoint) checkpoint("listener_name_failed");
     (void)close(fd);
     return false;
   }
+  if (checkpoint) checkpoint("listener_name_done");
   fd_ = fd;
   std::memcpy(nonce_, nonce.data(), nonce.size());
   nonce_[32] = 0;
   port_ = ntohs(address.sin_port);
   status_only_ = status_only;
+  public_feed_ = public_feed;
   last_reject_reason_ = 0;
   return true;
 }
@@ -285,6 +393,24 @@ void StoreLiveVisualLoopbackListener::set_account_state_json(
     account_state_json_ = std::move(status);
 }
 
+void StoreLiveVisualLoopbackListener::set_queue_state_json(
+    std::string status) {
+  // Independently recheck the resident reader's public projection before it
+  // enters the nonce-bound HTTP response. Unknown/private keys fail closed.
+  if (safe_public_queue_json(status))
+    queue_state_json_ = std::move(status);
+  else
+    queue_state_json_ = "null";
+}
+
+void StoreLiveVisualLoopbackListener::set_saved_state_json(
+    std::string status) {
+  if (safe_public_saved_json(status))
+    saved_state_json_ = std::move(status);
+  else
+    saved_state_json_ = "null";
+}
+
 std::string StoreLiveVisualLoopbackListener::response_for(
     std::string_view request, std::uint64_t now_ms,
     StoreLiveVisualLoopbackResult &result) {
@@ -316,21 +442,29 @@ std::string StoreLiveVisualLoopbackListener::response_for(
   const std::string path = "/kfc-store-visual/v1/" + std::string(nonce_);
   const std::string account_path = "/kfc-store-account/v1/" +
       std::string(nonce_);
+  const std::string public_path = "/kfc-store-public/v1/" +
+      std::string(nonce_);
   const std::string install_path = "/kfc-store-install/v1/" +
       std::string(nonce_);
   const std::string origin = "http://127.0.0.1:" +
       std::to_string(port_);
   const std::string absolute = origin + path;
   const std::string account_absolute = origin + account_path;
+  const std::string public_absolute = origin + public_path;
   const std::string install_absolute = origin + install_path;
   const bool account_request = expected_target(target, account_path) ||
       expected_target(target, account_absolute);
+  const bool public_request = public_feed_ &&
+      (expected_target(target, public_path) ||
+       expected_target(target, public_absolute));
   const bool install_request = expected_target(target, install_path) ||
       expected_target(target, install_absolute);
   if ((method != "GET" && method != "OPTIONS") ||
       (version != "HTTP/1.0" && version != "HTTP/1.1") ||
-      (status_only_ && !account_request && !install_request) ||
-      (!account_request && !install_request && !expected_target(target, path) &&
+      (status_only_ && !account_request && !install_request &&
+       !public_request) ||
+      (!account_request && !install_request && !public_request &&
+       !expected_target(target, path) &&
        !expected_target(target, absolute))) {
     last_reject_reason_ = 5;
     return http_response(404, "Not Found");
@@ -381,6 +515,12 @@ std::string StoreLiveVisualLoopbackListener::response_for(
     result = StoreLiveVisualLoopbackResult::preflight;
     return http_response(204, "No Content");
   }
+  if (public_request) {
+    result = StoreLiveVisualLoopbackResult::served;
+    return http_response(200, "OK", "{\"v\":1,\"account\":" +
+        account_state_json_ + ",\"queue\":" + queue_state_json_ +
+        ",\"saved\":" + saved_state_json_ + "}");
+  }
   if (account_request) {
     // This endpoint contains only bounded booleans and fixed diagnostic copy.
     // It is independent of the visual lease so login remains usable during a
@@ -389,7 +529,7 @@ std::string StoreLiveVisualLoopbackListener::response_for(
     return http_response(200, "OK",
                          form_status_json(form_status_, account_state_json_,
                              install_arm_available_ ? install_arm_json_ :
-                                 "null"));
+                                 "null", queue_state_json_));
   }
   if (install_request) {
     result = StoreLiveVisualLoopbackResult::served;
@@ -411,7 +551,7 @@ std::string StoreLiveVisualLoopbackListener::response_for(
 }
 
 StoreLiveVisualLoopbackResult StoreLiveVisualLoopbackListener::poll_once(
-    std::uint64_t now_ms) {
+    std::uint64_t now_ms, unsigned max_work_ms) {
   if (!active()) return StoreLiveVisualLoopbackResult::disabled;
   pollfd ready{};
   ready.fd = fd_;
@@ -433,7 +573,13 @@ StoreLiveVisualLoopbackResult StoreLiveVisualLoopbackListener::poll_once(
     return StoreLiveVisualLoopbackResult::io_error;
   }
   const auto start = std::chrono::steady_clock::now();
-  const timeval timeout{0, 100000};
+  const auto work_budget = std::min(max_client_work,
+      std::chrono::milliseconds(std::max(1u, max_work_ms)));
+  const auto deadline = start + work_budget;
+  const auto socket_timeout_us = std::min<std::chrono::microseconds>(
+      std::chrono::microseconds(100000), work_budget);
+  const timeval timeout{static_cast<time_t>(socket_timeout_us.count() / 1000000),
+                        static_cast<suseconds_t>(socket_timeout_us.count() % 1000000)};
   (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
   const bool loopback_peer = peer.sin_family == AF_INET &&
@@ -444,7 +590,7 @@ StoreLiveVisualLoopbackResult StoreLiveVisualLoopbackListener::poll_once(
   bool complete = false;
   if (loopback_peer) {
     while (request.size() <= max_request &&
-           std::chrono::steady_clock::now() - start <= max_client_work) {
+           std::chrono::steady_clock::now() < deadline) {
       const ssize_t received = recv(client, buffer, sizeof(buffer), 0);
       if (received > 0) {
         request.append(buffer, static_cast<std::size_t>(received));
@@ -463,9 +609,28 @@ StoreLiveVisualLoopbackResult StoreLiveVisualLoopbackListener::poll_once(
     last_reject_reason_ = loopback_peer ? 2 : 1;
     response = http_response(400, "Bad Request");
   }
-  const bool sent = send_bounded(client, response, start);
+  const bool sent = send_bounded(client, response, deadline);
   (void)close(client);
   return sent ? result : StoreLiveVisualLoopbackResult::io_error;
+}
+
+StoreLiveVisualLoopbackBatch StoreLiveVisualLoopbackListener::drain_public_burst(
+    std::uint64_t now_ms) {
+  StoreLiveVisualLoopbackBatch batch{};
+  const auto deadline = std::chrono::steady_clock::now() + public_burst_budget;
+  for (unsigned i = 0; i < public_burst_limit; ++i) {
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remaining <= 0) break;
+    const auto result = poll_once(now_ms, static_cast<unsigned>(remaining));
+    if (result == StoreLiveVisualLoopbackResult::waiting ||
+        result == StoreLiveVisualLoopbackResult::disabled ||
+        result == StoreLiveVisualLoopbackResult::io_error) break;
+    ++batch.processed;
+    if (result == StoreLiveVisualLoopbackResult::served) ++batch.served;
+    if (result == StoreLiveVisualLoopbackResult::rejected) ++batch.rejected;
+  }
+  return batch;
 }
 
 void StoreLiveVisualLoopbackListener::stop() {

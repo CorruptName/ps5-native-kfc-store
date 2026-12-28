@@ -44,6 +44,11 @@ bool uuid_valid(std::string_view id) {
     return true;
 }
 
+bool attempt_id_valid(std::string_view id) {
+    return id.size() == 32 &&
+        std::all_of(id.begin(), id.end(), lowercase_hex);
+}
+
 bool bearer_valid(std::string_view bearer) {
     if (bearer.size() < 20 || bearer.size() > 256) return false;
     return std::all_of(bearer.begin(), bearer.end(), [](char c) {
@@ -158,8 +163,9 @@ void Broker::clear_session() {
         job_id_.clear();
         package_id_.clear();
         content_id_.clear();
+        attempt_id_.clear();
         state_ = State::idle;
-        awaiting_lost_reply_reconciliation_ = false;
+        uncertain_recoverable_ = false;
     }
 }
 
@@ -183,8 +189,11 @@ bool Broker::refresh_store_projection(std::string &store_safe_json) {
     return true;
 }
 
-InstallResult Broker::install_product(std::string_view store_product_id) {
+InstallResult Broker::install_product(std::string_view store_product_id,
+                                      std::string_view attempt_id) {
     if (!store_product_id_valid(store_product_id))
+        return {State::invalid_id, {}};
+    if (!attempt_id.empty() && !attempt_id_valid(attempt_id))
         return {State::invalid_id, {}};
     if (origin_.empty() || bearer_.empty())
         return {State::not_signed_in, {}};
@@ -206,9 +215,11 @@ InstallResult Broker::install_product(std::string_view store_product_id) {
         !reinstallable_product_fresh(store_product_id))
         return {State::package_unavailable, {}};
     const std::string package_id = found->package_id;
-    const InstallResult result = install(package_id);
+    const InstallResult result = install(package_id, attempt_id);
     if (result.state == State::accepted || result.state == State::uncertain) {
         active_store_product_id_ = store_product_id;
+    }
+    if (result.state == State::accepted) {
         completed_base_.erase(std::remove_if(completed_base_.begin(),
             completed_base_.end(), [store_product_id](const CompletedBase &item) {
                 return item.product_id == store_product_id;
@@ -223,11 +234,15 @@ void Broker::cancel_job_if_valid(std::string_view job_id) {
         backend_.cancel_job(origin_, bearer_, job_id);
 }
 
-InstallResult Broker::install(std::string_view requested) {
+InstallResult Broker::install(std::string_view requested,
+                              std::string_view attempt_id) {
     if (!package_id_valid(requested)) return {State::invalid_id, {}};
+    if (!attempt_id.empty() && !attempt_id_valid(attempt_id))
+        return {State::invalid_id, {}};
     if (origin_.empty() || bearer_.empty()) return {State::not_signed_in, {}};
     if (in_flight_) return {State::busy, job_id_};
-    awaiting_lost_reply_reconciliation_ = false;
+    uncertain_recoverable_ = false;
+    attempt_id_.assign(attempt_id);
     active_store_product_id_.clear();
     active_title_id_.clear();
     active_platform_.clear();
@@ -254,7 +269,9 @@ InstallResult Broker::install(std::string_view requested) {
     }
 
     const HelperReply helper = installer_.submit(
-        ticket.url, found.package.name, found.package.content_id);
+        ticket.url, found.package.name, found.package.content_id, attempt_id_);
+    uncertain_recoverable_ = helper.delivery == HelperDelivery::response_lost &&
+                             !attempt_id_.empty();
     secure_clear(ticket.url);
     if (helper.delivery == HelperDelivery::not_sent) {
         cancel_job_if_valid(ticket.job_id);
@@ -271,7 +288,7 @@ InstallResult Broker::install(std::string_view requested) {
     // The helper reports the ID returned by AppInstUtil, which can differ
     // from the expected catalog ID. Never switch the completion target to an
     // unrelated ID. A submitted request cannot safely be retried or canceled
-    // here. Only a lost reply may later be reconciled from native status.
+    // here, so preserve it as uncertain for manual reconciliation.
     content_id_ = found.package.content_id;
     if (base_identity_valid(found.package)) {
         active_title_id_ = found.package.title_id;
@@ -281,29 +298,28 @@ InstallResult Broker::install(std::string_view requested) {
     state_ = helper.delivery == HelperDelivery::replied &&
                      !content_id_.empty() && helper.content_id == content_id_
                  ? State::accepted : State::uncertain;
-    awaiting_lost_reply_reconciliation_ =
-        helper.delivery == HelperDelivery::response_lost;
     in_flight_ = true;
     return {state_, job_id_};
 }
 
 void Broker::observe_helper_status(const HelperStatus &helper) {
-    if (!in_flight_ ||
-        (state_ != State::accepted && state_ != State::uncertain) ||
-        !helper.available ||
-        helper.content_id != content_id_ || content_id_.empty())
+    if (!in_flight_ || (state_ != State::accepted &&
+                        state_ != State::uncertain) || !helper.available ||
+        helper.content_id != content_id_ || content_id_.empty() ||
+        (!attempt_id_.empty() && helper.attempt_id != attempt_id_))
         return;
+    // A lost install reply can be reconciled from an active native transfer
+    // or its terminal status only when the helper reports this request's exact
+    // attempt ID and content ID. A prior same-title install has another token.
     if (state_ == State::uncertain) {
-        if (!awaiting_lost_reply_reconciliation_) return;
-        // A completed status can be left over from a prior install of the
-        // same title. Require a fresh active observation after this KFCQI
-        // before any terminal state can resolve its lost reply.
-        if (helper.active && helper.error_code == 0 &&
-            helper.phase != "error") {
-            state_ = State::accepted;
-            awaiting_lost_reply_reconciliation_ = false;
-        }
-        return;
+        if (!uncertain_recoverable_ ||
+            helper.attempt_id != attempt_id_) return;
+        if (!helper.active && helper.error_code == 0 &&
+            helper.phase != "error" && helper.phase != "completed" &&
+            helper.phase != "canceled" && helper.phase != "cancelled" &&
+            !fully_playable(helper)) return;
+        state_ = State::accepted;
+        uncertain_recoverable_ = false;
     }
     // Native errors can arrive with an active/nonterminal phase. The exact
     // content-ID match above still gates every terminal decision.
@@ -378,7 +394,8 @@ Status Broker::status() {
     // Logout must not expose the previous account's job to Store JS. Keep
     // watching an acknowledged native install so a later sign-in can proceed.
     if (origin_.empty() || bearer_.empty()) {
-        if (in_flight_ && state_ == State::accepted)
+        if (in_flight_ && (state_ == State::accepted ||
+                           state_ == State::uncertain))
             observe_helper_status(installer_.status());
         Status hidden;
         hidden.state = State::not_signed_in;
@@ -388,15 +405,24 @@ Status Broker::status() {
     out.state = state_;
     out.job_id = job_id_;
     out.package_id = package_id_;
-    out.store_product_id = active_store_product_id_;
     if (job_id_.empty()) return out;
     if (!origin_.empty() && !bearer_.empty())
         out.backend = backend_.job_status(origin_, bearer_, job_id_);
     out.helper = installer_.status();
     out.helper_matches = out.helper.available && !content_id_.empty() &&
-                         out.helper.content_id == content_id_;
+                         out.helper.content_id == content_id_ &&
+                         (attempt_id_.empty() ||
+                          out.helper.attempt_id == attempt_id_);
     observe_helper_status(out.helper);
     out.state = state_;
+    if ((out.state == State::accepted || out.state == State::completed ||
+         out.state == State::failed || out.state == State::canceled) &&
+        out.helper_matches && !attempt_id_.empty() &&
+        out.helper.attempt_id == attempt_id_ &&
+        (out.helper.active || out.state == State::completed ||
+         out.state == State::failed || out.state == State::canceled) &&
+        store_product_id_valid(active_store_product_id_))
+        out.active_store_product_id = active_store_product_id_;
     return out;
 }
 

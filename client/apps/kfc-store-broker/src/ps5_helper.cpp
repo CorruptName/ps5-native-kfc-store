@@ -36,6 +36,13 @@ constexpr int helper_port = 19178;
 constexpr int elfldr_port = 9021;
 constexpr std::size_t max_reply = 4096;
 
+bool valid_attempt_id(std::string_view id) {
+    if (id.size() != 32) return false;
+    return std::all_of(id.begin(), id.end(), [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
+
 struct SceAddress {
     std::uint8_t length = 16;
     std::uint8_t family = 2;
@@ -164,7 +171,7 @@ bool ping() {
     return root.value && json_is_true(json_object_get(root.value, "ok")) &&
            int_field(root.value, "version", version) && version == 2 &&
            int_field(root.value, "statusLayoutVersion",
-                     status_layout_version) && status_layout_version == 3 &&
+                     status_layout_version) && status_layout_version == 4 &&
            int_field(root.value, "result", result) && result == 0;
 }
 
@@ -194,11 +201,12 @@ bool Ps5HelperClient::ensure_ready() {
 
 HelperReply Ps5HelperClient::submit(std::string_view ticket_url,
                                      std::string_view content_name,
-                                     std::string_view content_id) {
+                                     std::string_view content_id,
+                                     std::string_view attempt_id) {
     HelperReply out;
     if (ticket_url.empty() || ticket_url.size() > 2048 ||
         content_name.empty() || content_name.size() > 160 ||
-        content_id.size() >= 48) return out;
+        content_id.size() >= 48 || !valid_attempt_id(attempt_id)) return out;
     json_t *request = json_object();
     if (!request) return out;
     json_object_set_new(request, "op", json_string("install"));
@@ -207,13 +215,12 @@ HelperReply Ps5HelperClient::submit(std::string_view ticket_url,
                         json_stringn(content_name.data(), content_name.size()));
     json_object_set_new(request, "contentId",
                         json_stringn(content_id.data(), content_id.size()));
+    json_object_set_new(request, "attemptId",
+                        json_stringn(attempt_id.data(), attempt_id.size()));
     char *encoded = json_dumps(request, JSON_COMPACT | JSON_ENSURE_ASCII);
     json_decref(request);
     if (!encoded) return out;
-    // A long native call may outlive this bounded reply wait. The caller
-    // reconciles a lost reply from exact, read-only native status instead of
-    // resubmitting the package.
-    const Exchange response = exchange(encoded, 120);
+    const Exchange response = exchange(encoded, 30);
     secure_zero(encoded, std::strlen(encoded));
     std::free(encoded);
     out.delivery = response.delivery;
@@ -248,6 +255,8 @@ HelperStatus Ps5HelperClient::status() {
     if (!json_is_boolean(active) ||
         !json_is_boolean(copy_only) ||
         !text_field(root.value, "contentId", 47, out.content_id) ||
+        !text_field(root.value, "attemptId", 32, out.attempt_id) ||
+        (!out.attempt_id.empty() && !valid_attempt_id(out.attempt_id)) ||
         !text_field(root.value, "status", 32, out.phase) ||
         !u64_field(root.value, "downloadedBytes", out.downloaded_bytes) ||
         !u64_field(root.value, "totalBytes", out.total_bytes) ||

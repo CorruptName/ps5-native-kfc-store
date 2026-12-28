@@ -49,6 +49,7 @@ void StoreInstallStatusModel::activated(const StoreInstallBridge &bridge,
   epoch_ = bridge.epoch();
   product_id_.clear();
   native_acknowledged_ = false;
+  reconciled_from_status_ = false;
   native_terminal_proven_ = false;
   observer_ready_ = false;
   baseline_idle_seen_ = false;
@@ -106,6 +107,7 @@ bool StoreInstallStatusModel::begin_dispatch(
   product_id_ = synthetic_product_id;
   state_ = StoreInstallUiState::dispatching;
   native_acknowledged_ = false;
+  reconciled_from_status_ = false;
   native_terminal_proven_ = false;
   kfcqi_accepted_ = false;
   retryable_rejection_ = false;
@@ -124,6 +126,7 @@ void StoreInstallStatusModel::submitted(std::string_view synthetic_product_id,
     retryable_rejection_ = false;
     product_id_ = synthetic_product_id;
     native_acknowledged_ = true;
+    reconciled_from_status_ = false;
     kfcqi_accepted_ = true;
     state_ = StoreInstallUiState::accepted;
   } else if (outcome == StoreInstallOutcome::uncertain &&
@@ -131,6 +134,7 @@ void StoreInstallStatusModel::submitted(std::string_view synthetic_product_id,
     retryable_rejection_ = false;
     product_id_ = synthetic_product_id;
     native_acknowledged_ = false;
+    reconciled_from_status_ = false;
     state_ = StoreInstallUiState::uncertain;
   } else if (outcome == StoreInstallOutcome::busy &&
              bridge.pending_reconciliation()) {
@@ -162,6 +166,7 @@ bool StoreInstallStatusModel::begin_next_job(const StoreInstallBridge &bridge) {
   product_id_.clear();
   state_ = StoreInstallUiState::ready;
   native_acknowledged_ = false;
+  reconciled_from_status_ = false;
   native_terminal_proven_ = false;
   kfcqi_accepted_ = false;
   kfcqs_completed_seen_ = false;
@@ -185,6 +190,7 @@ bool StoreInstallStatusModel::begin_retry_job(const StoreInstallBridge &bridge) 
   product_id_.clear();
   state_ = StoreInstallUiState::ready;
   native_acknowledged_ = false;
+  reconciled_from_status_ = false;
   native_terminal_proven_ = false;
   kfcqi_accepted_ = false;
   kfcqs_completed_seen_ = false;
@@ -223,21 +229,25 @@ void StoreInstallStatusModel::observe_status(const StoreResidentStatus &status,
   if (!bridge.pending_reconciliation() && status.state == "idle")
     baseline_idle_seen_ = true;
   if (bridge.pending_reconciliation()) {
-    // A lost KFCQI reply can be resolved by the helper's read-only status,
-    // but only after it identifies this exact synthetic product. The broker
-    // publishes accepted only after observing fresh native activity for an
-    // uncertain submission, so an old same-title terminal is insufficient.
-    const bool matched_product = !product_id_.empty() &&
-        status.product_id == product_id_;
-    if (!native_acknowledged_ && matched_product &&
-        status.state == "accepted") {
+    // A lost KFCQI reply alone cannot identify a native install. The broker
+    // may recover it from the helper's exact content-ID match and report only
+    // the corresponding public synthetic product in a fresh KFCQS. The
+    // pre-dispatch idle baseline and current epoch rule out a stale job.
+    const bool exact_terminal = status.state == "completed" ||
+        status.state == "failed" || status.state == "canceled";
+    if (!native_acknowledged_ && baseline_idle_seen_ &&
+        state_ == StoreInstallUiState::uncertain &&
+        (status.state == "accepted" || exact_terminal) &&
+        valid_product(product_id_) &&
+        status.active_store_product_id == product_id_) {
       native_acknowledged_ = true;
-      kfcqi_accepted_ = true;
+      reconciled_from_status_ = true;
+      // The per-attempt native helper token makes a direct terminal KFCQS
+      // distinguishable from the preceding job even if no running poll was
+      // observed between submissions.
+      if (exact_terminal) running_transition_seen_ = true;
     }
-    // Never accept a terminal belonging to a different or older job. A
-    // terminal for this same product is still insufficient as the first
-    // proof of an uncertain reinstall; its fresh accepted state must be seen.
-    if (!matched_product || !native_acknowledged_ || !baseline_idle_seen_) {
+    if (!native_acknowledged_ || !baseline_idle_seen_) {
       state_ = StoreInstallUiState::uncertain;
       return;
     }
@@ -370,6 +380,8 @@ std::string StoreInstallStatusModel::numeric_report(
       "\nkfcqs_result=" + std::to_string(static_cast<unsigned>(last_result_)) +
       "\nbroker_state=" + std::to_string(broker_state_code(broker_state_)) +
       "\nnative_acknowledged=" + std::to_string(native_acknowledged_ ? 1 : 0) +
+      "\nreconciled_from_status=" +
+          std::to_string(reconciled_from_status_ ? 1 : 0) +
       "\nnative_terminal_proven=" +
           std::to_string(native_terminal_proven_ ? 1 : 0) +
       "\nbaseline_idle_seen=" +

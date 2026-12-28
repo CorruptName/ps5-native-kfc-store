@@ -62,10 +62,14 @@ public:
 // Same KFC backend endpoints as the native title, with native-only bearer.
 class HttpBackend final : public Backend {
 public:
+    // Version 3 explicitly asks for the published V2 scene. Versions 1 and
+    // 2 retain their existing request and fallback behavior.
     HttpBackend(HttpClient &http, JsonCodec &json,
                 unsigned native_layout_version = 1)
         : http_(http), json_(json),
-          native_layout_version_(native_layout_version == 2 ? 2 : 1) {}
+          native_layout_version_((native_layout_version == 2 ||
+                                  native_layout_version == 3)
+                                     ? native_layout_version : 1) {}
     ProjectionReply store_projection(std::string_view origin,
                                      std::string_view bearer) override;
     PackageLookup find_package(std::string_view origin, std::string_view bearer,
@@ -89,7 +93,8 @@ public:
     virtual bool ensure_ready() = 0;
     virtual HelperReply submit(std::string_view ticket_url,
                                std::string_view content_name,
-                               std::string_view content_id) = 0;
+                               std::string_view content_id,
+                               std::string_view attempt_id) = 0;
     virtual HelperStatus status() = 0;
     virtual TitlePresence probe_title(std::string_view,
                                       std::string_view) {
@@ -102,7 +107,8 @@ public:
     explicit LoopbackInstaller(HelperClient &helper) : helper_(helper) {}
     HelperReply submit(std::string_view ticket_url,
                        std::string_view content_name,
-                       std::string_view content_id) override;
+                       std::string_view content_id,
+                       std::string_view attempt_id) override;
     HelperStatus status() override { return helper_.status(); }
     TitlePresence probe_title(std::string_view title_id,
                               std::string_view platform) override {

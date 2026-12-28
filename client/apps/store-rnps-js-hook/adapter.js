@@ -93,8 +93,7 @@
     })[0];
     var coverOrigin = cover && /^(https?:\/\/[^/?#@]+)/.exec(cover.url);
     var bySize = artwork && artwork.bySize;
-    if ((product.packageKind !== 'base' && product.packageKind !== 'update') ||
-        !artwork ||
+    if (product.packageKind !== 'base' || !artwork ||
         typeof artwork !== 'object' || Array.isArray(artwork) ||
         Object.keys(artwork).length !== 2 || artwork.version !== 2 ||
         !bySize || typeof bySize !== 'object' || Array.isArray(bySize) ||
@@ -1015,6 +1014,142 @@
     nativeStoreLayoutV2: function () {
       return active && active.nativeStoreLayoutV2 ?
         JSON.parse(JSON.stringify(active.nativeStoreLayoutV2)) : null;
+    },
+    // A cold BGS source has no usable Store experience. Expose only a fresh
+    // copy of the already validated local projection, and bind its initial
+    // view to the id observed from this Store's runtime configuration.
+    // Calling this does not mutate fetch, navigation, or the BGS source.
+    syntheticExperience: function (options) {
+      var defer = !!(options && options.deferInitialView === true &&
+        options.initialViewId === undefined);
+      if (!active || root.fetch !== wrappedFetch || !options ||
+          (!defer && !uuid.test(options.initialViewId || ''))) return null;
+      // Only the runtime-family visual candidate may reuse the assembled
+      // stock shape after its cold BGS source has been validated. The stock
+      // module supplies geometry; the published KFC projection supplies all
+      // visible content. Unknown layouts keep the bounded synthetic path.
+      var stockTemplate = root.KfcColdStockShapeTemplate;
+      if (root.__kfcStoreUseCanonicalColdTemplateV1 === true &&
+          root.__kfcStoreRuntimeFamilyVisualOnlyV1 === true &&
+          active.nativeStoreLayout && stockTemplate &&
+          typeof stockTemplate.instantiate === 'function') {
+        var stockSeed = null;
+        try {
+          stockSeed = stockTemplate.instantiate(active.nativeStoreLayout,
+            defer ? undefined : options.initialViewId);
+        } catch (_) {}
+        if (stockSeed) {
+          // installDraftFromAdapter ran before the cold BGS role was known.
+          // Select its V1 stock composition only for this confirmed source.
+          root.__kfcStoreEnableV2VisualTrialV1 = false;
+          return stockSeed;
+        }
+      }
+      var seed;
+      try {
+        seed = JSON.parse(JSON.stringify(active.fallbackExperience));
+      } catch (_) { return null; }
+      if (!seed || !Array.isArray(seed.views) ||
+          seed.views.length < 2 || seed.views.length > 1500 ||
+          !seed.views[0] || seed.views[0].id !== mosaicViewId ||
+          !seed.views[0].telemetryData ||
+          seed.views[0].telemetryData.emsViewId !== mosaicViewId) return null;
+      // The ordinary fallback shares one shelf view across tabs. A cold
+      // full-scene builder needs each section to own a distinct view. Bind
+      // its first visible section view to the Store's observed initial ID.
+      var shelf = seed.views[1];
+      if (!shelf || !uuid.test(shelf.id) || !shelf.telemetryData ||
+          !Array.isArray(seed.navTree && seed.navTree.items)) return null;
+      var oldShelfId = shelf.id;
+      var firstViewId = defer ? oldShelfId : options.initialViewId;
+      var layout = active.nativeStoreLayout;
+      var firstSection = null;
+      if (layout) {
+        // A cold profile has no stock BGS navigation to inherit. The
+        // published layout is already validated by compile(); construct a
+        // matching source graph so the full overlay can verify its tab and
+        // section relationships before committing the first view.
+        if (!Array.isArray(layout.tabs) || !Array.isArray(layout.sections) ||
+            !layout.tabs.length || layout.tabs.length > 12 ||
+            !layout.sections.length || layout.sections.length > 100 ||
+            !seed.navTree.items.length ||
+            !seed.navTree.items[0].items ||
+            !seed.navTree.items[0].items.length) return null;
+        var tabTemplate = seed.navTree.items[0];
+        var sectionTemplate = tabTemplate.items[0];
+        var tabs = [], byId = Object.create(null);
+        var visible = Object.create(null), seenKeys = Object.create(null);
+        var t, s;
+        for (t = 0; t < layout.tabs.length; ++t) {
+          var configuredTab = layout.tabs[t];
+          if (!configuredTab || typeof configuredTab.id !== 'string' ||
+              !/^[A-Za-z0-9][A-Za-z0-9_+.-]{0,39}$/.test(configuredTab.id) ||
+              own(byId, configuredTab.id)) return null;
+          var tab = JSON.parse(JSON.stringify(tabTemplate));
+          tab.id = fallbackUuid(10 + t);
+          tab.name = configuredTab.label;
+          tab.slug = configuredTab.id;
+          tab.alias = 'kfc-store-' + configuredTab.id.toLowerCase();
+          tab.items = [];
+          tabs.push(tab);
+          byId[configuredTab.id] = tab;
+          visible[configuredTab.id] = configuredTab.visible;
+        }
+        for (s = 0; s < layout.sections.length; ++s) {
+          var configuredSection = layout.sections[s];
+          var key = configuredSection && configuredSection.key;
+          var slash = typeof key === 'string' ? key.indexOf('/') : -1;
+          if (slash < 1 || key.indexOf('/', slash + 1) !== -1 ||
+              own(seenKeys, key) || !own(byId, key.slice(0, slash)) ||
+              !/^[A-Za-z0-9][A-Za-z0-9_+.-]{0,39}$/.test(
+                key.slice(slash + 1))) return null;
+          seenKeys[key] = true;
+          var section = JSON.parse(JSON.stringify(sectionTemplate));
+          section.id = fallbackUuid(1000 + s);
+          section.name = configuredSection.title;
+          section.slug = key.slice(slash + 1);
+          byId[key.slice(0, slash)].items.push(section);
+          if (!firstSection && visible[key.slice(0, slash)] &&
+              configuredSection.visible) firstSection = section;
+        }
+        if (!firstSection || tabs.some(function (tab) {
+          return !tab.items.length;
+        })) return null;
+        seed.navTree.items = tabs;
+      }
+      var used = Object.create(null);
+      used[firstViewId] = true;
+      var boundViews = [];
+      var sectionIndex = 0;
+      for (var t = 0; t < seed.navTree.items.length; ++t) {
+        var sections = seed.navTree.items[t] && seed.navTree.items[t].items;
+        if (!Array.isArray(sections) || sections.length > 20) return null;
+        for (var s = 0; s < sections.length; ++s) {
+          var links = sections[s] && sections[s].links;
+          if (!Array.isArray(links) || links.length !== 1 ||
+              !links[0] || links[0].link !== 'EMS_VIEW:' + oldShelfId)
+            return null;
+          var isFirst = firstSection ?
+            seed.navTree.items[t].items[s] === firstSection :
+            sectionIndex === 0;
+          var nextId = isFirst ? firstViewId : fallbackUuid(100 + sectionIndex);
+          if (!isFirst && used[nextId])
+            nextId = fallbackUuid(200 + sectionIndex);
+          ++sectionIndex;
+          if (!isFirst && used[nextId]) return null;
+          used[nextId] = true;
+          var bound = JSON.parse(JSON.stringify(shelf));
+          bound.id = nextId;
+          if (!bound.telemetryData) return null;
+          bound.telemetryData.emsViewId = nextId;
+          links[0].link = 'EMS_VIEW:' + nextId;
+          boundViews.push(bound);
+        }
+      }
+      if (sectionIndex < 1 || sectionIndex > 100 ||
+          boundViews.length !== sectionIndex) return null;
+      seed.views = boundViews;
+      return seed;
     },
     isSyntheticProductId: function (productId) {
       return typeof productId === 'string' &&

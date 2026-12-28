@@ -19,6 +19,14 @@ build completed a two-game queued install check. The original Store overlay
 and its ELF are built from the [client source](../client/README.md), not
 shipped in this server directory.
 
+A single newer runtime-family ELF was checked on firmware 10.20, 13.20, and
+14.42 with the development backend: the Store layout, Search, Cart and Back,
+and game details worked on each console. A download was observed on 14.42.
+Those checks did not retest installation on 10.20 or 13.20 with that ELF, or
+the newer ELF with this standalone backend. Use a matching client and backend
+release; see the [client compatibility notes](../client/FIRMWARE_COMPATIBILITY.md)
+for the current test scope.
+
 ## Quick start
 
 The server runs on a PC or NAS that your jailbroken PS5 can reach. No games
@@ -115,7 +123,8 @@ artwork. You can drag tabs and shelves, then click a banner or shelf in the
 preview to edit it. The preview currently uses a saved native scene template;
 Browse card count and order can differ on the PS5. The PS5 draws final spacing
 and animation itself. The saved geometry was observed on firmware 13.20;
-other firmware versions have not been checked.
+the newer runtime-family client also rendered the full layout on 10.20 and
+14.42. The browser preview can still differ from the console's final layout.
 
 ![Visual editor for Store tabs and shelves](docs/screenshots/admin-layout.png)
 
@@ -268,7 +277,13 @@ removes it. The sidebar has **Overview**, **Catalog**, **Native Store**, and
    **Publish to current Store**. The draft editor also lets you restore a
    previous published revision.
 4. **Consoles** lets you approve devices, set download speeds, assign browsing
-   and download permissions, and manage permission groups.
+   and download permissions, and manage permission groups. If a console shows
+   the ordinary blank Store, choose **Collect compatibility report**, enter
+   its private LAN IP address, and download the redacted status ZIP. FTP must
+   be running on the console at port `2121`. The ZIP contains status counters,
+   not Store bundle files. New clients provide a session marker in `session.txt`
+   and `support.txt`. If those markers differ, the ZIP labels the older fields
+   stale or unverified instead of presenting them as the current report.
 
 The native Store still renders through its existing section views; the editor
 checks whether a draft fits those views before allowing publication. Reload

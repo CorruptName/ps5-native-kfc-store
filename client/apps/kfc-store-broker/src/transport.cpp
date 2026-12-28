@@ -57,7 +57,7 @@ ProjectionReply HttpBackend::store_projection(std::string_view origin,
     };
     unsigned requested_version = native_layout_version_;
     HttpReply response = fetch(requested_version);
-    if (native_layout_version_ == 2 && response.reached &&
+    if (native_layout_version_ != 1 && response.reached &&
         (response.status == 400 || response.status == 404 ||
          response.status == 413 || response.status == 422 ||
          response.status == 501)) {
@@ -71,9 +71,9 @@ ProjectionReply HttpBackend::store_projection(std::string_view origin,
     out.http_status = response.status;
     if (response.status == 200) {
         out.projection = json_.store_projection(response.body);
-        // A server that ignores the opt-in header, or emits a malformed v2
-        // layout, must never leave the Store without its known-good v1 layout.
-        if (requested_version == 2 &&
+        // A server that ignores an opt-in header, or emits a malformed V2
+        // layout, must never leave the Store without its known-good V1 layout.
+        if (requested_version != 1 &&
             (!out.projection.valid ||
              out.projection.native_layout_version != 2)) {
             response = fetch(1);
@@ -159,9 +159,10 @@ JobStatus HttpBackend::job_status(std::string_view origin,
 
 HelperReply LoopbackInstaller::submit(std::string_view ticket_url,
                                       std::string_view content_name,
-                                      std::string_view content_id) {
+                                      std::string_view content_id,
+                                      std::string_view attempt_id) {
     if (!helper_.ensure_ready()) return {};
-    return helper_.submit(ticket_url, content_name, content_id);
+    return helper_.submit(ticket_url, content_name, content_id, attempt_id);
 }
 
 bool bind_native_session(Broker &broker, NativeSessionInput &input) {

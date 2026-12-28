@@ -130,9 +130,10 @@ private:
 
 // A ConsoleLog/renderer marker alone cannot install. This adapter checks the
 // live native Store foreground, consumes a fresh physical Cross edge when
-// configured, and verifies the exact product/title against authenticated
-// helper projections twice. It permits one pending action and does not submit
-// an install itself.
+// configured, and verifies the exact product/title against an authenticated
+// helper projection. Dialog mode rechecks after consent; physical mode
+// rechecks at KFCQI dispatch. It permits one pending action and does not
+// submit an install itself.
 class StoreNativeInstallCorroborator final : public StorePressNativeCorroborator {
 public:
   StoreNativeInstallCorroborator(StoreResidentIo &io,
@@ -148,8 +149,16 @@ public:
       std::uint64_t epoch, std::uint64_t sequence,
       std::chrono::steady_clock::time_point observed_at,
       std::string &title, int &user_id) override;
+  bool corroborate_cached_queued_intent(
+      std::string_view synthetic_product_id, std::uint64_t epoch,
+      std::uint64_t sequence,
+      std::chrono::steady_clock::time_point observed_at,
+      std::string_view cached_title, int &user_id) override;
   bool revalidate_queued_intent(std::string_view synthetic_product_id,
       std::string_view title, int user_id) override;
+  StoreQueuedRevalidation revalidate_queued_intent_state(
+      std::string_view synthetic_product_id, std::string_view title,
+      int user_id) override;
   unsigned last_result_code() const {
     return last_result_code_.load(std::memory_order_acquire);
   }

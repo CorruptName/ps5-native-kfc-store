@@ -89,11 +89,17 @@ public:
   StoreInstallOutcome request_from_native_press(StoreResidentIo &io,
                                                 const StoreInstallPress &press);
   bool admit_verified_press(const StoreInstallPress &press);
-  bool refresh_authenticated_projection(StoreResidentIo &io);
+  bool refresh_authenticated_projection(StoreResidentIo &io,
+      StoreResidentResult *result = nullptr);
+  // Native-only title proof from the last authenticated KFCQR response.
+  // A miss must use the ordinary fresh corroboration path.
+  bool authenticated_cached_title(std::string_view product_id,
+      std::uint64_t epoch, std::string &title) const;
   StoreInstallOutcome request_admitted_install(StoreResidentIo &io,
       const StoreVerifiedInstallIntent &intent,
       StorePressNativeCorroborator &native,
-      StoreInstallDiagnostic *diagnostic = nullptr);
+      StoreInstallDiagnostic *diagnostic = nullptr,
+      bool *retryable_preflight = nullptr);
   void forget_admitted(std::uint64_t sequence);
   void disarm();
   std::uint64_t epoch() const { return armed_ ? epoch_ : 0; }
@@ -119,6 +125,7 @@ private:
   std::array<std::uint8_t, 32> action_key_{};
   std::string executor_name_;
   std::vector<std::string> product_ids_;
+  std::vector<std::string> product_titles_;
   std::chrono::steady_clock::time_point projection_at_{};
   std::uint64_t epoch_ = 0;
   std::uint64_t last_press_sequence_ = 0;

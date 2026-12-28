@@ -16,7 +16,9 @@ const blockedDirectories = new Set(["data", "media", "node_modules",
   "metadata", "test", "tests", "__tests__", ".runtime"]);
 const workingOnly = new Set([".git", "data", "media", "node_modules",
   "metadata", "test", "tests", "__tests__", ".runtime"]);
-const blockedExtensions = new Set([".pkg", ".elf", ".self", ".sprx", ".pfs"]);
+const blockedExtensions = new Set([".pkg", ".elf", ".self", ".sprx", ".pfs",
+  ".hbc", ".rambundle", ".bundle"]);
+const capturedStoreName = /^NPXS40047-(?:system|ota)\.(?:hbc|rambundle|js)$/i;
 const textExtensions = new Set([".js", ".json", ".md", ".txt", ".html", ".css", ".ts", ".tsx",
   ".mjs", ".ps1", ".example", ".gitignore"]);
 const allowedExtensions = new Set([...textExtensions, ".png", ".jpg", ".jpeg"]);
@@ -40,7 +42,9 @@ function inspect(directory, top = false) {
       continue;
     }
     if (!entry.isFile()) { problems.push(`unexpected file type: ${relative}`); continue; }
-    if (blockedNames.has(entry.name) || blockedExtensions.has(path.extname(entry.name).toLowerCase()))
+    if (blockedNames.has(entry.name) ||
+        blockedExtensions.has(path.extname(entry.name).toLowerCase()) ||
+        capturedStoreName.test(entry.name))
       problems.push(`runtime or media file: ${relative}`);
     if (entry.name !== "LICENSE" && entry.name !== ".gitignore" &&
         relative !== "start-store.cmd" &&

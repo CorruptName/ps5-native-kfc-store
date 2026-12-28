@@ -17,8 +17,20 @@ backend setup scanned 46 packages in 30 games without a manual catalog. The
 matching release ELF accepted the backend address through the PS5 keyboard
 without a separate OnionHEN load. Store artwork, configured tabs, Search, and
 navigation worked, and a 1.03 GB PS5 base game reached Installed. Two queued
-base game installs had completed on an earlier public build. Other firmware
-versions remain unverified.
+base game installs had completed on an earlier public build. These results do
+not establish compatibility on other firmware. A separate **13.60** tester
+saw the startup and catalog notifications, but the original Store retained
+its stock tabs and empty placeholder shelves. That failure remains unresolved;
+notifications alone do not confirm a visible Store layout.
+
+The newer **shared runtime family development ELF** was tested on PS5
+firmwares **10.20, 13.20, and 14.42**. The same ELF showed the configured
+layout, Search, Cart and Back, and game details on one console running each
+firmware. A download was observed on 14.42; the exact ELF did not receive a
+new Install and queue test on all three. See the
+[firmware validation matrix](client/FIRMWARE_COMPATIBILITY.md) for the precise
+evidence and limits. The latest published release remains the v0.2.0 preview
+until a matching new ELF and backend package are published.
 
 In one timed firmware 13.20 run with ShellUI already settled, the fast-start
 client reached **Hook armed** about 2.3 seconds after ELF execution began and
@@ -111,6 +123,10 @@ If the package count is zero, check the selected folders and the scan status
 in Overview. If the console stays on the ordinary blank Store, close Store
 completely and reopen it after **Catalog ready**. The [client guide](client/README.md#ps5-notifications)
 explains each notification.
+
+For an unsupported Store bundle, the separate
+[optional diagnostic](client/apps/store-rnps-probe/README.md) can capture a
+private bundle sample without changing the Store.
 
 ## Source, license, and credits
 

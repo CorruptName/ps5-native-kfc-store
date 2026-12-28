@@ -17,6 +17,7 @@ const { applyScanOverrides } = require("./catalog-overrides");
 const { createAuth } = require("./auth");
 const { inspectDirectory, checkOrigin } = require("./setup");
 const { createInstalls } = require("./installs");
+const { createCompatibilityReport } = require("./compatibility-report");
 const { syntheticProductId } = require("./store-ems-projection");
 const { storeProjection, guestStoreProjection, nativeV1Snapshot } = require("./store-projection");
 const { previewNativeLayout } = require("./native-store-preview");
@@ -532,6 +533,26 @@ function createApp(config) {
 
   async function adminRoutes(req, res, route, method) {
     requireAdmin(req);
+    if (route === "/api/admin/compatibility-report" && method === "POST") {
+      const input = await body(req);
+      if (Object.keys(input).length !== 1 ||
+          !Object.hasOwn(input, "ps5Ip")) error("Enter the PS5 LAN IP address");
+      const { archive, availability } = await createCompatibilityReport(input.ps5Ip, {
+        version: require("../package.json").version,
+        games: catalog.read().games.length,
+        packages: catalog.read().packages.size,
+        catalogRevision: state.read().catalogRevision,
+      });
+      res.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Disposition": "attachment; filename=NativeStore-compatibility-report.zip",
+        "Content-Length": archive.length,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Native-Report-Status": availability,
+      });
+      return res.end(archive);
+    }
     if (route === "/api/admin/setup/status" && method === "GET") {
       const directories = await Promise.all([...config.packageDirectories].map(
         async ([id, dir]) => ({ id, ...(await inspectDirectory(dir)) })));
