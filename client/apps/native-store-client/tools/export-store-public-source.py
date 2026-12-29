@@ -53,7 +53,8 @@ def sources() -> list[Path]:
                          ".test." in source.name or ".spec." in source.name)):
                 add(source.relative_to(ROOT).as_posix())
 
-    for path in ("README.md", "FIRMWARE_COMPATIBILITY.md", "NOTICE.md",
+    for path in ("README.md", "FIRMWARE_COMPATIBILITY.md",
+                 "NEXHEN_COMPATIBILITY.md", "NOTICE.md",
                  "LICENSE", ".gitignore",
                  "apps/native-store-client/CMakeLists.txt"):
         add(path)

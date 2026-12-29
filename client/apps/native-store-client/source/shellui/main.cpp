@@ -1470,10 +1470,10 @@ void send_store_launch_notification(const char *message) {
   (void)send(0, &request, sizeof(request), 0);
 }
 
-void notify_store_startup_failure() {
-  if (g_store_launch_notification.startup_failed())
-    send_store_launch_notification(
-        "KFC Store: Startup failed. See /user/data/KfcStoreProbe.");
+void notify_store_startup_failure(bool run_script_already_hooked = false) {
+  const char *message = g_store_launch_notification.claim_startup_failure_message(
+      run_script_already_hooked);
+  if (message) send_store_launch_notification(message);
 }
 #endif
 
@@ -11529,10 +11529,12 @@ int main() {
     target_bytes_hex(query_code, query_check.copied, query_hex);
     char report[512];
     const int length = std::snprintf(report, sizeof(report),
-        "foreign_hook_or_unknown_prologue; stock rows unchanged\n"
+        "%s; stock rows unchanged\n"
         "RunScript reason=%s prot=%d,%d copy=%d first16=%s\n"
         "BuildWhereClause reason=%s prot=%d,%d copy=%d first16=%s\n"
         "Hook target attempts=run:%u query:%u",
+        run_check.reason == TargetReject::foreign_jump
+            ? "run_script_already_hooked" : "foreign_hook_or_unknown_prologue",
         target_reject_name(run_check.reason), run_check.first_protection,
         run_check.last_protection, run_check.copy_result, run_hex,
         target_reject_name(query_check.reason), query_check.first_protection,
@@ -11541,7 +11543,7 @@ int main() {
     status(length > 0 && length < static_cast<int>(sizeof(report)) ? report :
            "foreign_hook_or_unknown_prologue; diagnostic_overflow");
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
-    notify_store_startup_failure();
+    notify_store_startup_failure(run_check.reason == TargetReject::foreign_jump);
 #endif
     return 1;
   }

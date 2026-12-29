@@ -45,6 +45,13 @@ for **Payload loaded; Store hook armed**, **Catalog ready**, and the detected
 **Native Store route** or **Legacy Store route**. A failed startup reports
 **Startup failed. See /user/data/KfcStoreProbe.** The route notice is based on
 the observed Store runtime family; it does not prove the layout rendered.
+If **RunScript already hooked; Store hook not armed** appears, another ShellUI
+hook owns the method the client needs. The client leaves that hook untouched;
+reloading the Store or sending the ELF again in the same ShellUI session will
+not resolve the conflict. Check `/user/data/HomebrewTabRuntime/status.txt` for
+the bounded target report before changing either payload's configuration.
+See [nexHEN compatibility](NEXHEN_COMPATIBILITY.md) for the confirmed
+RunScript conflict and the available ShellUI configuration workaround.
 These notices are optional and cannot block payload startup if the notification
 service is unavailable. This notification update has passed host checks and a
 PS5 build; its new ELF has not yet been checked on a console.
