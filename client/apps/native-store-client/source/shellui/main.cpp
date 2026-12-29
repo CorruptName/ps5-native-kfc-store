@@ -1096,6 +1096,7 @@ struct KFCHenBrokerConnection {
   uint64_t token = 0;
   uint64_t run_method = 0;
   uint64_t update_method = 0;
+  uint64_t console_method = 0;
 };
 KFCHenBrokerConnection g_kfchen_broker{};
 std::atomic<bool> g_kfchen_broker_connected{false};
@@ -6505,6 +6506,12 @@ void kfchen_run_next_adapter(MonoObject *executor, MonoObject *bundle) {
   homebrew_tab::KFCHenRunAroundScope::call_next(executor, bundle);
 }
 
+void kfchen_console_next_adapter(MonoString *message, int level, void *error,
+                                 void *userarg) {
+  homebrew_tab::KFCHenConsoleAroundScope::call_next(message, level, error,
+                                                    userarg);
+}
+
 void kfchen_run_around(void *, void *executor, void *bundle,
                        KFCHenRunNextV1 next, void *next_context) {
   homebrew_tab::kfchen_broker_run_when_ready(
@@ -6513,6 +6520,19 @@ void kfchen_run_around(void *, void *executor, void *bundle,
         homebrew_tab::KFCHenRunAroundScope scope(next, next_context);
         run_script_hook(static_cast<MonoObject *>(executor),
                         static_cast<MonoObject *>(bundle));
+      });
+}
+
+int kfchen_console_around(void *, void *message, int level, void *error,
+                          void *userarg, KFCHenConsoleNextV2 next,
+                          void *next_context) {
+  return homebrew_tab::kfchen_broker_console_when_ready(
+      g_kfchen_client_ready.load(std::memory_order_acquire), message, level,
+      error, userarg, next, next_context, [&] {
+        homebrew_tab::KFCHenConsoleAroundScope scope(next, next_context);
+        console_log_hook(static_cast<MonoString *>(message), level, error,
+                         userarg);
+        return scope.next_called() ? 0 : 1;
       });
 }
 
@@ -6558,6 +6578,7 @@ bool connect_kfchen_broker(pid_t pid, uint64_t run_method) {
   uint64_t token = 0;
   uint64_t generation = 0;
   uint64_t update_method = 0;
+  uint64_t console_method_address = 0;
   {
     homebrew_tab::KFCHenBrokerLease lease(
         broker, __atomic_load_n(&broker->generation, __ATOMIC_ACQUIRE));
@@ -6565,8 +6586,12 @@ bool connect_kfchen_broker(pid_t pid, uint64_t run_method) {
       if (g_kfchen_run_method)
         g_store_ui_update_probe.reset_for_new_hook_owner();
       update_method = resolve_store_ui_update_probe_target();
+      MonoMethod *console_method = g_mono.method(g_executor, "ConsoleLog", 4);
+      if (console_method_shape(console_method))
+        console_method_address = g_mono.compile(console_method);
       const bool shape = homebrew_tab::kfchen_broker_shape(
-          *broker, static_cast<uint64_t>(pid), run_method, update_method);
+          *broker, static_cast<uint64_t>(pid), run_method, update_method,
+          console_method_address);
       if (shape) {
         const uint64_t heartbeat = __atomic_load_n(&broker->heartbeat,
                                                     __ATOMIC_ACQUIRE);
@@ -6585,6 +6610,8 @@ bool connect_kfchen_broker(pid_t pid, uint64_t run_method) {
                                          broker->run_script_detour) &&
             kfchen_broker_target_matches(pid, update_method,
                                          broker->application_update_detour) &&
+            kfchen_broker_target_matches(pid, console_method_address,
+                                         broker->console_log_detour) &&
             kfchen_broker_function_is_executable(pid, register_address) &&
             kfchen_broker_function_is_executable(pid, unregister_address)) {
           g_script_original = &kfchen_run_next_adapter;
@@ -6593,6 +6620,7 @@ bool connect_kfchen_broker(pid_t pid, uint64_t run_method) {
           hooks.struct_size = sizeof(hooks);
           hooks.around_run_script = &kfchen_run_around;
           hooks.after_application_update = &kfchen_update_after;
+          hooks.around_console_log = &kfchen_console_around;
           registered = broker->register_hooks(&hooks, &token) == 0 &&
               token != 0;
           generation = broker->generation;
@@ -6604,8 +6632,13 @@ bool connect_kfchen_broker(pid_t pid, uint64_t run_method) {
     munmap(mapped, KFCHEN_HOOK_BROKER_PAGE_SIZE);
     return false;
   }
-  g_kfchen_broker = {broker, generation, token, run_method, update_method};
+  g_kfchen_broker = {broker, generation, token, run_method, update_method,
+                     console_method_address};
   g_kfchen_run_method = run_method;
+  g_console_original = &kfchen_console_next_adapter;
+#if defined(HBT_STORE_VISUAL_PROBE) && HBT_STORE_VISUAL_PROBE
+  g_store_status_bridge_available.store(true, std::memory_order_release);
+#endif
   g_kfchen_broker_connected.store(true, std::memory_order_release);
   if (g_kfchen_client_startup_complete.load(std::memory_order_acquire)) {
     mark_store_ui_update_probe_armed();
@@ -6626,11 +6659,16 @@ void poll_kfchen_broker(pid_t pid) {
   const uint64_t state = __atomic_load_n(&page->lease_state, __ATOMIC_ACQUIRE);
   const bool same_generation = homebrew_tab::kfchen_broker_same_generation(
       *page, static_cast<uint64_t>(pid), g_kfchen_broker.generation,
-      g_kfchen_broker.run_method, g_kfchen_broker.update_method);
+      g_kfchen_broker.run_method, g_kfchen_broker.update_method,
+      g_kfchen_broker.console_method);
   if (!homebrew_tab::kfchen_broker_detach_ready(state, same_generation))
     return;
   g_kfchen_client_ready.store(false, std::memory_order_release);
   g_kfchen_broker_connected.store(false, std::memory_order_release);
+  g_console_original = nullptr;
+#if defined(HBT_STORE_VISUAL_PROBE) && HBT_STORE_VISUAL_PROBE
+  g_store_status_bridge_available.store(false, std::memory_order_release);
+#endif
   g_store_ui_update_probe.set_hook_status(
       homebrew_tab::StoreUiUpdateHookStatus::target_unsafe);
 #if defined(HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE) && HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE
@@ -11839,7 +11877,8 @@ int main() {
     (defined(HBT_STORE_TEN20_DYNAMIC_SCENE) && HBT_STORE_TEN20_DYNAMIC_SCENE)) && \
     (!defined(HBT_STORE_DIAGNOSTIC_ONLY) || !HBT_STORE_DIAGNOSTIC_ONLY))
   const uint64_t shape_clock = monotonic_ms();
-  if (shape_clock && install_optional_console_bridge(pid) &&
+  if (!kfchen_broker_mode && shape_clock &&
+      install_optional_console_bridge(pid) &&
       shape_probe_opted_in())
     g_shape_install_ms.store(shape_clock, std::memory_order_release);
 #endif

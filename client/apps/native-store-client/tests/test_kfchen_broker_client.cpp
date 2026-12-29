@@ -16,6 +16,10 @@ void original_once(void *context, void *, void *) {
   static_cast<Trace *>(context)->push(2);
 }
 
+void console_next_once(void *context, void *, int, void *, void *) {
+  static_cast<Trace *>(context)->push(2);
+}
+
 int register_stub(const KFCHenHookSubscriptionV1 *, std::uint64_t *) {
   return 0;
 }
@@ -34,17 +38,26 @@ int main() {
   broker.heartbeat = 10;
   broker.run_script_method = 0x1000;
   broker.application_update_method = 0x2000;
+  broker.console_log_method = 0x2500;
   broker.run_script_detour = 0x3000;
   broker.application_update_detour = 0x4000;
+  broker.console_log_detour = 0x4500;
   broker.register_hooks = register_stub;
   broker.unregister_hooks = unregister_stub;
 
-  assert(homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2000));
-  assert(!homebrew_tab::kfchen_broker_shape(broker, 59, 0x1000, 0x2000));
-  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1001, 0x2000));
-  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2001));
+  assert(homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2000,
+                                          0x2500));
+  assert(!homebrew_tab::kfchen_broker_shape(broker, 59, 0x1000, 0x2000,
+                                           0x2500));
+  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1001, 0x2000,
+                                           0x2500));
+  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2001,
+                                           0x2500));
+  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2000,
+                                           0x2501));
   broker.abi_version++;
-  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2000));
+  assert(!homebrew_tab::kfchen_broker_shape(broker, 58, 0x1000, 0x2000,
+                                           0x2500));
   broker.abi_version--;
 
   std::uint8_t jump[16] = {0x49, 0xbb};
@@ -62,7 +75,7 @@ int main() {
   assert(homebrew_tab::kfchen_heartbeat_advanced(10, 11));
   assert(!homebrew_tab::kfchen_heartbeat_advanced(10, 10));
   assert(homebrew_tab::kfchen_broker_same_generation(
-      broker, 58, broker.generation, 0x1000, 0x2000));
+      broker, 58, broker.generation, 0x1000, 0x2000, 0x2500));
   assert(!homebrew_tab::kfchen_broker_detach_ready(0, true));
 
   // The worker can miss the brief closing state while the same page is
@@ -70,7 +83,7 @@ int main() {
   const auto prior_generation = broker.generation;
   broker.generation++;
   assert(!homebrew_tab::kfchen_broker_same_generation(
-      broker, 58, prior_generation, 0x1000, 0x2000));
+      broker, 58, prior_generation, 0x1000, 0x2000, 0x2500));
   assert(homebrew_tab::kfchen_broker_detach_ready(0, false));
   broker.generation = prior_generation;
 
@@ -100,6 +113,10 @@ int main() {
   homebrew_tab::kfchen_broker_update_when_ready(
       false, [&] { early.push(4); });
   assert(early.count == 1);
+  const int early_console = homebrew_tab::kfchen_broker_console_when_ready(
+      false, nullptr, 0, nullptr, nullptr, console_next_once, &early,
+      [&] { early.push(9); return 1; });
+  assert(early_console == 0 && early.count == 2 && early.events[1] == 2);
 
   Trace trace;
   // KFC's existing handler must retain work on both sides of the original.
@@ -134,5 +151,31 @@ int main() {
   homebrew_tab::kfchen_broker_update_when_ready(
       true, [&] { frame.push(4); });
   assert(frame.count == 2 && frame.events[0] == 2 && frame.events[1] == 4);
+
+  Trace normal_console;
+  const int normal_result = homebrew_tab::kfchen_broker_console_when_ready(
+      true, nullptr, 0, nullptr, nullptr, console_next_once, &normal_console,
+      [&] {
+        homebrew_tab::KFCHenConsoleAroundScope scope(console_next_once,
+                                                     &normal_console);
+        normal_console.push(1);
+        homebrew_tab::KFCHenConsoleAroundScope::call_next(nullptr, 0,
+                                                          nullptr, nullptr);
+        return scope.next_called() ? 0 : 1;
+      });
+  assert(normal_result == 0 && normal_console.count == 2 &&
+         normal_console.events[0] == 1 && normal_console.events[1] == 2);
+
+  Trace consumed_console;
+  const int consumed_result = homebrew_tab::kfchen_broker_console_when_ready(
+      true, nullptr, 0, nullptr, nullptr, console_next_once,
+      &consumed_console, [&] {
+        homebrew_tab::KFCHenConsoleAroundScope scope(console_next_once,
+                                                     &consumed_console);
+        consumed_console.push(1);
+        return scope.next_called() ? 0 : 1;
+      });
+  assert(consumed_result == 1 && consumed_console.count == 1 &&
+         consumed_console.events[0] == 1);
   return 0;
 }
