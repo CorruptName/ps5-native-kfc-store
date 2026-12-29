@@ -10,34 +10,31 @@ packages that they are entitled to use.
 
 ## Compatibility and dependencies
 
-- The exact runtime-family v21 ELF was checked on firmware 10.20, 13.20, and
-  14.42 for the Store layout, Search, Cart/Back, and game detail. An install
-  started on 14.42 during that check. The launch-notification source change
-  was built and host-tested later; its resulting ELF has not been checked on
-  all three consoles. Other firmware versions remain unverified.
+- ShellUI behavior and the native Store overlay have been observed on firmware
+  13.20. The payload SDK includes more firmware profiles, but this does not
+  establish Store UI compatibility on those versions. Use a fresh ShellUI
+  generation for each test payload.
 - The build uses the pinned OnionHEN v1.0.0 beta 2 **source** as a library
   dependency. It does not embed or install OnionHEN, kstuff, or an exploit.
-- Build on Windows with MSYS2 CLANG64, portable LLVM 18, a PS5 Payload SDK
-  with the newer CRT used for 14.42 support (v0.43 or later), Ninja, CMake,
-  Python 3, and Node.js. The server is supplied as a separate backend project. Its `publicOrigin` must be
+- Build on Windows with this workspace's MSYS2 CLANG64, portable LLVM 18,
+  PS5 Payload SDK, Ninja, CMake, Python 3, and Node.js. The server is supplied as a separate backend project. Its `publicOrigin` must be
   the same console-reachable origin selected below, because the server issues
   package download tickets using that value.
 
 Place the external PS5 Payload SDK at `toolchains/ps5-payload-sdk` and the
 official OnionHEN source at `references/onionhen-v1-homebrew`. The OnionHEN
 checkout must be at commit `286de65a797f6420dbb84da1d201704d9c70bf6a`;
-the CMake profile verifies that pin. The build script also accepts external
-`PS5_PAYLOAD_SDK` and `ONIONHEN_SOURCE_DIR` paths if they are exported inside
-the MSYS command. The `invoke-msys2.ps1` wrapper selects the workspace SDK
-first, so a shell override must occur after that selection. Neither
-dependency is included in the source archive.
+the CMake profile verifies that pin. For an external checkout, set
+`PS5_PAYLOAD_SDK` and `ONIONHEN_SOURCE_DIR` to absolute MSYS paths before
+running the build. `ONIONHEN_ROOT` can select another checkout for development
+host checks. Neither dependency is included in the source archive.
 
 ## Select the self-hosted server
 
-On first launch, the PS5 keyboard can save the backend origin to
-`/data/kfcstore/server-origin.txt`. An administrator may also create that
-file through FTP. ShellUI sees it as `/user/data/kfcstore/server-origin.txt`.
-Put one origin on one line, with no path or trailing slash. For example:
+Before loading a public-built ELF, create an administrator-owned file at
+`/data/kfcstore/server-origin.txt` on the console. ShellUI sees that same
+file as `/user/data/kfcstore/server-origin.txt`. Put one origin on one line,
+with no path or trailing slash. For example:
 
 ```text
 https://store.example.org

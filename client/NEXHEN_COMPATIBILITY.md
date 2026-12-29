@@ -1,5 +1,19 @@
 # nexHEN ShellUI compatibility
 
+## KFCHen cooperative hook
+
+[KFCHen](https://github.com/Movinggun/KFCHen) adds a versioned ShellUI hook
+broker for `JSJavaScriptExecutor.RunScript` and `PUI.Application.Update`. The
+client source now detects that broker and registers callbacks with it instead
+of placing a second inline detour over KFCHen's hooks. The existing direct
+detour path remains for sessions without a live KFCHen broker. KFCHen must be
+loaded before this client on a fresh ShellUI session. A broker attached to an
+older or different ShellUI process is rejected.
+
+The client integration passed host checks and a PS5 build. The combined
+broker and client have not yet been tested on a console. The observations below
+describe stock nexHEN and still apply when its own ShellUI injection is used.
+
 ## What was observed
 
 On one firmware 13.20 PS5 running nexHEN v1.50 build 240, nexHEN and the KFC

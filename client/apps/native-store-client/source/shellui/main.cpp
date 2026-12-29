@@ -8,6 +8,7 @@
 #include "query_rewrite.hpp"
 #include "shape_probe.hpp"
 #include "store_target_retry.hpp"
+#include "kfchen_broker_client.hpp"
 #if defined(HBT_STORE_SESSION_PROBE) && HBT_STORE_SESSION_PROBE
 #include "executor_name_probe.hpp"
 #include "store_executor_name.hpp"
@@ -1089,6 +1090,18 @@ BuildWhere g_query_original = nullptr;
 RunScript g_script_original = nullptr;
 ConsoleLog g_console_original = nullptr;
 std::atomic<Update> g_update_original{nullptr};
+struct KFCHenBrokerConnection {
+  KFCHenHookBrokerV1 *page = nullptr;
+  uint64_t generation = 0;
+  uint64_t token = 0;
+  uint64_t run_method = 0;
+  uint64_t update_method = 0;
+};
+KFCHenBrokerConnection g_kfchen_broker{};
+std::atomic<bool> g_kfchen_broker_connected{false};
+std::atomic<bool> g_kfchen_client_ready{false};
+std::atomic<bool> g_kfchen_client_startup_complete{false};
+uint64_t g_kfchen_run_method = 0;
 MonoMethod *g_reload_method = nullptr;
 std::atomic<uint64_t> g_hooks_published_ms{0};
 std::atomic<uint64_t> g_home_started_ms{0};
@@ -3190,10 +3203,9 @@ homebrew_tab::StoreUiSceneObservation sample_store_ui_scene(
 }
 #endif
 
-// The first-stage build only counts callbacks. The second-stage build pins the
-// callback receiver before the original method, then samples after it. Both
-// stages call that original exactly once and leave Install disabled.
-void store_ui_update_probe_hook(MonoObject *instance) {
+// The direct detour pins the receiver before the original and samples after.
+// KFCHen's broker calls the sample-only variant after its own original call.
+void record_store_ui_update(MonoObject *instance, bool call_original) {
   const std::uint64_t now_ms = monotonic_ms();
   g_store_ui_update_probe.record_callback(now_ms);
 #if defined(HBT_STORE_TEN20_UI_SCENE_PROBE) && HBT_STORE_TEN20_UI_SCENE_PROBE
@@ -3213,8 +3225,10 @@ void store_ui_update_probe_hook(MonoObject *instance) {
                    g_mono.gchandle_free);
   MonoObject *pinned_app = sample_due ? app_pin.pin(instance) : nullptr;
 #endif
-  Update original = g_update_original.load(std::memory_order_acquire);
-  if (original) original(instance);
+  if (call_original) {
+    Update original = g_update_original.load(std::memory_order_acquire);
+    if (original) original(instance);
+  }
 #if defined(HBT_STORE_TEN20_UI_SCENE_PROBE) && HBT_STORE_TEN20_UI_SCENE_PROBE
   if (sample_due) {
     homebrew_tab::StoreUiSceneObservation sample{};
@@ -3241,7 +3255,15 @@ void store_ui_update_probe_hook(MonoObject *instance) {
 #endif
 }
 
-void install_store_ui_update_probe(pid_t pid) {
+void store_ui_update_probe_hook(MonoObject *instance) {
+  record_store_ui_update(instance, true);
+}
+
+void store_ui_update_probe_after_original(MonoObject *instance) {
+  record_store_ui_update(instance, false);
+}
+
+uint64_t resolve_store_ui_update_probe_target() {
   using homebrew_tab::StoreUiUpdateHookStatus;
 #if defined(HBT_STORE_TEN20_UI_SCENE_PROBE) && HBT_STORE_TEN20_UI_SCENE_PROBE
   using homebrew_tab::StoreUiSceneStatus;
@@ -3250,14 +3272,14 @@ void install_store_ui_update_probe(pid_t pid) {
   if (sceKernelGetProsperoSystemSwVersion(&version) != 0) {
     g_store_ui_update_probe.set_hook_status(
         StoreUiUpdateHookStatus::firmware_unavailable);
-    return;
+    return 0;
   }
   g_store_ui_update_firmware = version.version;
 #if !defined(HBT_STORE_GENERIC_NATIVE_INSTALL_CANDIDATE) || !HBT_STORE_GENERIC_NATIVE_INSTALL_CANDIDATE
   if (!homebrew_tab::is_ten20_firmware_code(version.version)) {
     g_store_ui_update_probe.set_hook_status(
         StoreUiUpdateHookStatus::wrong_firmware);
-    return;
+    return 0;
   }
 #else
   // The generic action candidate is admitted by a live PUI image/class,
@@ -3266,20 +3288,20 @@ void install_store_ui_update_probe(pid_t pid) {
   if (version.version == 0) {
     g_store_ui_update_probe.set_hook_status(
         StoreUiUpdateHookStatus::firmware_unavailable);
-    return;
+    return 0;
   }
 #endif
   MonoImage *pui = dll_image("Sce.PlayStation.PUI.dll");
   if (!pui) {
     g_store_ui_update_probe.set_hook_status(
         StoreUiUpdateHookStatus::pui_image_missing);
-    return;
+    return 0;
   }
   MonoClass *app = g_mono.klass(pui, "Sce.PlayStation.PUI", "Application");
   if (!app) {
     g_store_ui_update_probe.set_hook_status(
         StoreUiUpdateHookStatus::pui_class_missing);
-    return;
+    return 0;
   }
 #if defined(HBT_STORE_TEN20_UI_SCENE_PROBE) && HBT_STORE_TEN20_UI_SCENE_PROBE
   g_store_ui_update_probe.set_scene_probe_enabled(true);
@@ -3303,9 +3325,32 @@ void install_store_ui_update_probe(pid_t pid) {
   if (!method_shape("PUI.Application.Update/0", update, "System.Void")) {
     g_store_ui_update_probe.set_hook_status(
         StoreUiUpdateHookStatus::update_shape_unknown);
-    return;
+    return 0;
   }
   const uint64_t address = g_mono.compile(update);
+  if (!address)
+    g_store_ui_update_probe.set_hook_status(
+        StoreUiUpdateHookStatus::target_unsafe);
+  return address;
+}
+
+void mark_store_ui_update_probe_armed() {
+  using homebrew_tab::StoreUiUpdateHookStatus;
+  g_store_ui_update_probe.set_hook_status(StoreUiUpdateHookStatus::armed);
+#if defined(HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE) && HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE
+  // Keep the action gate disarmed until a current-generation scene check.
+  g_store_ui_scene_foreground.invalidate();
+#if defined(HBT_STORE_TEN20_UI_SCENE_AUTO_LATCH) && HBT_STORE_TEN20_UI_SCENE_AUTO_LATCH
+  g_store_ui_hook_generation.store(g_probe_generation,
+                                   std::memory_order_release);
+#endif
+#endif
+}
+
+void install_store_ui_update_probe(pid_t pid) {
+  using homebrew_tab::StoreUiUpdateHookStatus;
+  const uint64_t address = resolve_store_ui_update_probe_target();
+  if (!address) return;
   uint8_t original[16]{};
   if (!safe_target(pid, address, original)) {
     // safe_target rejects foreign jumps, traps, non-executable memory and
@@ -3337,16 +3382,7 @@ void install_store_ui_update_probe(pid_t pid) {
         StoreUiUpdateHookStatus::detour_commit_failed);
     return;
   }
-  g_store_ui_update_probe.set_hook_status(StoreUiUpdateHookStatus::armed);
-#if defined(HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE) && HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE
-  // Keep the action gate disarmed until the configured manual or automatic
-  // current-generation phase check succeeds on the worker.
-  g_store_ui_scene_foreground.invalidate();
-#if defined(HBT_STORE_TEN20_UI_SCENE_AUTO_LATCH) && HBT_STORE_TEN20_UI_SCENE_AUTO_LATCH
-  g_store_ui_hook_generation.store(g_probe_generation,
-                                   std::memory_order_release);
-#endif
-#endif
+  mark_store_ui_update_probe_armed();
 }
 #endif
 
@@ -6465,6 +6501,148 @@ void run_script_hook(MonoObject *executor, MonoObject *bundle) {
 #endif
 }
 
+void kfchen_run_next_adapter(MonoObject *executor, MonoObject *bundle) {
+  homebrew_tab::KFCHenRunAroundScope::call_next(executor, bundle);
+}
+
+void kfchen_run_around(void *, void *executor, void *bundle,
+                       KFCHenRunNextV1 next, void *next_context) {
+  homebrew_tab::kfchen_broker_run_when_ready(
+      g_kfchen_client_ready.load(std::memory_order_acquire), executor, bundle,
+      next, next_context, [&] {
+        homebrew_tab::KFCHenRunAroundScope scope(next, next_context);
+        run_script_hook(static_cast<MonoObject *>(executor),
+                        static_cast<MonoObject *>(bundle));
+      });
+}
+
+#if defined(HBT_STORE_TEN20_UI_UPDATE_PROBE) && HBT_STORE_TEN20_UI_UPDATE_PROBE
+void kfchen_update_after(void *, void *application) {
+  // KFCHen has already called the real PUI.Update on this UI thread.
+  homebrew_tab::kfchen_broker_update_when_ready(
+      g_kfchen_client_ready.load(std::memory_order_acquire), [&] {
+        store_ui_update_probe_after_original(
+            static_cast<MonoObject *>(application));
+      });
+}
+
+bool kfchen_broker_target_matches(pid_t pid, uint64_t method,
+                                   uint64_t detour) {
+  uint8_t code[16]{};
+  const int protection = kernel_get_vmem_protection(pid, detour, 1);
+  return method && detour &&
+      onion_proc_copyout(pid, method, code, sizeof(code)) == 0 &&
+      homebrew_tab::kfchen_jump_points_to(code, sizeof(code), detour) &&
+      protection >= 0 && (protection & PROT_EXEC) != 0;
+}
+
+bool kfchen_broker_function_is_executable(pid_t pid, uint64_t address) {
+  const int protection = kernel_get_vmem_protection(pid, address, 1);
+  return address && protection >= 0 && (protection & PROT_EXEC) != 0;
+}
+
+bool connect_kfchen_broker(pid_t pid, uint64_t run_method) {
+  // An absent rendezvous leaves the proven standalone detour path unchanged.
+  const int fd = open(KFCHEN_HOOK_BROKER_PATH, O_RDWR);
+  if (fd < 0) return false;
+  struct stat file{};
+  const bool file_ok = fstat(fd, &file) == 0 && S_ISREG(file.st_mode) &&
+      file.st_size == KFCHEN_HOOK_BROKER_PAGE_SIZE;
+  void *mapped = file_ok ? mmap(nullptr, KFCHEN_HOOK_BROKER_PAGE_SIZE,
+                                PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                         : MAP_FAILED;
+  close(fd);
+  if (mapped == MAP_FAILED) return false;
+  auto *broker = static_cast<KFCHenHookBrokerV1 *>(mapped);
+  bool registered = false;
+  uint64_t token = 0;
+  uint64_t generation = 0;
+  uint64_t update_method = 0;
+  {
+    homebrew_tab::KFCHenBrokerLease lease(
+        broker, __atomic_load_n(&broker->generation, __ATOMIC_ACQUIRE));
+    if (lease.held()) {
+      if (g_kfchen_run_method)
+        g_store_ui_update_probe.reset_for_new_hook_owner();
+      update_method = resolve_store_ui_update_probe_target();
+      const bool shape = homebrew_tab::kfchen_broker_shape(
+          *broker, static_cast<uint64_t>(pid), run_method, update_method);
+      if (shape) {
+        const uint64_t heartbeat = __atomic_load_n(&broker->heartbeat,
+                                                    __ATOMIC_ACQUIRE);
+        bool live = false;
+        for (unsigned i = 0; i < 6 && !live; ++i) {
+          usleep(50000);
+          live = homebrew_tab::kfchen_heartbeat_advanced(heartbeat,
+              __atomic_load_n(&broker->heartbeat, __ATOMIC_ACQUIRE));
+        }
+        const uint64_t register_address =
+            reinterpret_cast<uint64_t>(broker->register_hooks);
+        const uint64_t unregister_address =
+            reinterpret_cast<uint64_t>(broker->unregister_hooks);
+        if (live &&
+            kfchen_broker_target_matches(pid, run_method,
+                                         broker->run_script_detour) &&
+            kfchen_broker_target_matches(pid, update_method,
+                                         broker->application_update_detour) &&
+            kfchen_broker_function_is_executable(pid, register_address) &&
+            kfchen_broker_function_is_executable(pid, unregister_address)) {
+          g_script_original = &kfchen_run_next_adapter;
+          KFCHenHookSubscriptionV1 hooks{};
+          hooks.abi_version = KFCHEN_HOOK_BROKER_ABI;
+          hooks.struct_size = sizeof(hooks);
+          hooks.around_run_script = &kfchen_run_around;
+          hooks.after_application_update = &kfchen_update_after;
+          registered = broker->register_hooks(&hooks, &token) == 0 &&
+              token != 0;
+          generation = broker->generation;
+        }
+      }
+    }
+  }
+  if (!registered) {
+    munmap(mapped, KFCHEN_HOOK_BROKER_PAGE_SIZE);
+    return false;
+  }
+  g_kfchen_broker = {broker, generation, token, run_method, update_method};
+  g_kfchen_run_method = run_method;
+  g_kfchen_broker_connected.store(true, std::memory_order_release);
+  if (g_kfchen_client_startup_complete.load(std::memory_order_acquire)) {
+    mark_store_ui_update_probe_armed();
+    g_kfchen_client_ready.store(true, std::memory_order_release);
+  }
+  LOG_INFO("KFCHen hook broker connected: generation=%llu",
+           static_cast<unsigned long long>(generation));
+  return true;
+}
+
+void poll_kfchen_broker(pid_t pid) {
+  auto *page = g_kfchen_broker.page;
+  if (!page) {
+    if (g_kfchen_run_method)
+      (void)connect_kfchen_broker(pid, g_kfchen_run_method);
+    return;
+  }
+  const uint64_t state = __atomic_load_n(&page->lease_state, __ATOMIC_ACQUIRE);
+  const bool same_generation = homebrew_tab::kfchen_broker_same_generation(
+      *page, static_cast<uint64_t>(pid), g_kfchen_broker.generation,
+      g_kfchen_broker.run_method, g_kfchen_broker.update_method);
+  if (!homebrew_tab::kfchen_broker_detach_ready(state, same_generation))
+    return;
+  g_kfchen_client_ready.store(false, std::memory_order_release);
+  g_kfchen_broker_connected.store(false, std::memory_order_release);
+  g_store_ui_update_probe.set_hook_status(
+      homebrew_tab::StoreUiUpdateHookStatus::target_unsafe);
+#if defined(HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE) && HBT_STORE_TEN20_UI_SCENE_INSTALL_CANDIDATE
+  g_store_ui_scene_foreground.invalidate();
+  g_store_ui_install_latch_status.store(0, std::memory_order_release);
+#endif
+  munmap(page, KFCHEN_HOOK_BROKER_PAGE_SIZE);
+  g_kfchen_broker = {};
+  (void)connect_kfchen_broker(pid, g_kfchen_run_method);
+}
+#endif
+
 #if !defined(HBT_STORE_PUBLIC_BUILD) || !HBT_STORE_PUBLIC_BUILD
 std::string config_script(const std::vector<std::string> &ids) {
   std::string out = "globalThis.__homebrewTabConfig={ids:[";
@@ -9508,6 +9686,10 @@ void keep_alive(bool allow_store_helper = false) {
 #else
     sleep(1);
 #endif
+#if defined(HBT_STORE_TEN20_UI_UPDATE_PROBE) && HBT_STORE_TEN20_UI_UPDATE_PROBE && \
+    defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
+    if (g_kfchen_run_method) poll_kfchen_broker(getpid());
+#endif
 #if defined(HBT_STORE_NATIVE_DYNAMIC_CANDIDATE) && HBT_STORE_NATIVE_DYNAMIC_CANDIDATE
     if (first_candidate_loop)
       write_ten20_startup_breadcrumb("worker_loop_wake");
@@ -11496,16 +11678,23 @@ int main() {
 #endif
     return 1;
   }
+#if defined(HBT_STORE_TEN20_UI_UPDATE_PROBE) && HBT_STORE_TEN20_UI_UPDATE_PROBE && \
+    defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
+  const bool kfchen_broker_mode = connect_kfchen_broker(pid, run);
+#else
+  const bool kfchen_broker_mode = false;
+#endif
   uint8_t run_code[16] = {}, query_code[16] = {};
   TargetCheck run_check{}, query_check{};
   unsigned run_attempts = 1, query_attempts = 1;
 #if defined(HBT_STORE_TARGET_RETRY) && HBT_STORE_TARGET_RETRY
-  const bool run_safe = safe_target_bounded(pid, run, run_code,
-                                            run_check, run_attempts);
+  const bool run_safe = kfchen_broker_mode ||
+      safe_target_bounded(pid, run, run_code, run_check, run_attempts);
   const bool query_safe = safe_target_bounded(pid, query, query_code,
                                               query_check, query_attempts);
 #else
-  const bool run_safe = safe_target(pid, run, run_code, &run_check);
+  const bool run_safe = kfchen_broker_mode ||
+      safe_target(pid, run, run_code, &run_check);
   const bool query_safe = safe_target(pid, query, query_code, &query_check);
 #endif
 #if defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
@@ -11557,8 +11746,9 @@ int main() {
   if ((!store_only &&
        !PrepareDetour(query, reinterpret_cast<void *>(&build_where_hook),
                       &g_query_hook, false)) ||
-      !PrepareDetour(run, reinterpret_cast<void *>(&run_script_hook),
-                     &g_script_hook, false)) {
+      (!kfchen_broker_mode &&
+       !PrepareDetour(run, reinterpret_cast<void *>(&run_script_hook),
+                      &g_script_hook, false))) {
     status("detour_prepare_failed; stock rows unchanged");
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
     notify_store_startup_failure();
@@ -11568,7 +11758,9 @@ int main() {
   if ((!store_only &&
        std::memcmp(g_query_hook.patch.expected, query_code,
                    sizeof(query_code))) ||
-      std::memcmp(g_script_hook.patch.expected, run_code, sizeof(run_code))) {
+      (!kfchen_broker_mode &&
+       std::memcmp(g_script_hook.patch.expected, run_code,
+                   sizeof(run_code)))) {
     status("target_changed_during_prepare; stock rows unchanged");
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
     notify_store_startup_failure();
@@ -11577,7 +11769,8 @@ int main() {
   }
   if (!store_only)
     g_query_original = reinterpret_cast<BuildWhere>(g_query_hook.trampoline);
-  g_script_original = reinterpret_cast<RunScript>(g_script_hook.trampoline);
+  if (!kfchen_broker_mode)
+    g_script_original = reinterpret_cast<RunScript>(g_script_hook.trampoline);
   if (!store_only && !CommitDetour(&g_query_hook, false)) {
     status("query_detour_commit_failed; stock rows unchanged");
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
@@ -11592,7 +11785,7 @@ int main() {
   // Store can reach the hook as soon as CommitDetour succeeds.
   write_ten20_startup_breadcrumb("hook_prepare", 0, 0, true);
 #endif
-  if (!CommitDetour(&g_script_hook, false)) {
+  if (!kfchen_broker_mode && !CommitDetour(&g_script_hook, false)) {
     status("script_detour_commit_failed; stock rows unchanged");
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
     notify_store_startup_failure();
@@ -11602,6 +11795,16 @@ int main() {
     if (!store_only) keep_alive();
     return 1;
   }
+#if defined(HBT_STORE_TEN20_UI_UPDATE_PROBE) && HBT_STORE_TEN20_UI_UPDATE_PROBE && \
+    defined(HBT_STORE_PUBLIC_BUILD) && HBT_STORE_PUBLIC_BUILD
+  if (kfchen_broker_mode) {
+    // Equivalent to publishing the direct RunScript detour above. The broker
+    // has forwarded all earlier callbacks to the original unchanged.
+    mark_store_ui_update_probe_armed();
+    g_kfchen_client_startup_complete.store(true, std::memory_order_release);
+    g_kfchen_client_ready.store(true, std::memory_order_release);
+  }
+#endif
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
   g_runtime_family_revision.fetch_add(1, std::memory_order_release);
   (void)write_runtime_family_report();
@@ -11644,8 +11847,10 @@ int main() {
 #if defined(HBT_STORE_TEN20_UI_UPDATE_PROBE) && HBT_STORE_TEN20_UI_UPDATE_PROBE
   // A separate opt-in Store probe owns the PUI Update detour for this run.
   // Do not also arm the Home reload callback on that same method.
-  install_store_ui_update_probe(pid);
-  reload_status = "ten20_ui_update_probe; see ui-scene.txt";
+  if (!kfchen_broker_mode) install_store_ui_update_probe(pid);
+  reload_status = kfchen_broker_mode ?
+      "kfchen_broker_ui_update_probe; see ui-scene.txt" :
+      "ten20_ui_update_probe; see ui-scene.txt";
 #else
   if (!store_only && !g_ids.empty())
     reload_status = auto_reload_opted_in()
@@ -11674,7 +11879,9 @@ int main() {
 #endif
 #if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
   if (g_store_launch_notification.hook_armed())
-    send_store_launch_notification("KFC Store: Payload loaded; Store hook armed.");
+    send_store_launch_notification(kfchen_broker_mode ?
+        "KFC Store: KFCHen hooks attached." :
+        "KFC Store: Payload loaded; Store hook armed.");
 #endif
   keep_alive(marker_published);
   return 0;

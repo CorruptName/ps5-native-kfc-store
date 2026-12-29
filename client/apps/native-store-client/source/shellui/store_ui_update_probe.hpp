@@ -124,6 +124,39 @@ class StoreUiUpdateProbe {
 public:
   static constexpr std::uint32_t max_callback_count = 1000000000u;
 
+  // A KFCHen reinjection removes the old callbacks while ShellUI can keep
+  // the same PID and native generation. Require fresh Home and Store samples
+  // from the newly registered broker before arming Install again.
+  void reset_for_new_hook_owner() {
+    hook_status_.store(StoreUiUpdateHookStatus::not_attempted,
+                       std::memory_order_release);
+    callback_count_.store(0, std::memory_order_release);
+    first_callback_ms_.store(0, std::memory_order_release);
+    last_callback_ms_.store(0, std::memory_order_release);
+    scene_probe_enabled_.store(0, std::memory_order_release);
+    scene_metadata_status_.store(StoreUiSceneStatus::not_sampled,
+                                 std::memory_order_release);
+    last_scene_attempt_ms_.store(0, std::memory_order_release);
+    scene_samples_.store(0, std::memory_order_release);
+    scene_ok_.store(0, std::memory_order_release);
+    scene_store_app_.store(0, std::memory_order_release);
+    scene_home_app_.store(0, std::memory_order_release);
+    scene_other_app_.store(0, std::memory_order_release);
+    scene_modal_leaf_.store(0, std::memory_order_release);
+    scene_store_main_.store(0, std::memory_order_release);
+    scene_store_detail_.store(0, std::memory_order_release);
+    last_scene_revision_.fetch_add(1, std::memory_order_acq_rel);
+    last_scene_status_.store(StoreUiSceneStatus::not_sampled,
+                             std::memory_order_relaxed);
+    last_scene_leaf_.store(StoreUiSceneKind::unknown,
+                           std::memory_order_relaxed);
+    last_scene_app_.store(StoreUiSceneKind::unknown,
+                          std::memory_order_relaxed);
+    last_scene_depth_.store(0, std::memory_order_relaxed);
+    last_scene_ms_.store(0, std::memory_order_relaxed);
+    last_scene_revision_.fetch_add(1, std::memory_order_release);
+  }
+
   void set_hook_status(StoreUiUpdateHookStatus status) {
     hook_status_.store(status, std::memory_order_release);
   }
