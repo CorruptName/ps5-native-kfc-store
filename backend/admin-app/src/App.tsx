@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Database, Gamepad2, LayoutDashboard, LoaderCircle, LogOut,
+import { Database, Download, Gamepad2, LayoutDashboard, LoaderCircle, LogOut,
   RefreshCw, Save, Search, Server, ShieldCheck } from 'lucide-react';
 import { api, clearToken, getToken, setToken } from './api';
 import type { CatalogAdmin, CatalogGame, CatalogPackage, ScanStatus,
   SetupStatus, StoreConsole, StoreGroup } from './api';
 import NativeStoreEditor from './NativeStoreEditor';
+import Downloads from './Downloads';
 
-type Page = 'overview' | 'catalog' | 'native-store' | 'consoles';
+type Page = 'overview' | 'catalog' | 'native-store' | 'downloads' | 'consoles';
 const pages: Array<{ id: Page; title: string; icon: typeof Database }> = [
   { id: 'overview', title: 'Overview', icon: LayoutDashboard },
   { id: 'catalog', title: 'Catalog', icon: Gamepad2 },
   { id: 'native-store', title: 'Native Store', icon: Database },
+  { id: 'downloads', title: 'Downloads', icon: Download },
   { id: 'consoles', title: 'Consoles', icon: ShieldCheck },
 ];
 const message = (cause: unknown) => cause instanceof Error ? cause.message : 'Request failed.';
@@ -114,6 +116,7 @@ export default function App() {
           <h1>{title}</h1><p>{page === 'native-store' ? 'Arrange tabs, shelves, artwork and the games they show.' :
             page === 'catalog' ? scan ? 'PKGs are found automatically in your configured folders.' :
               'Review the packages in your catalog file.' :
+              page === 'downloads' ? 'Watch active and queued package transfers.' :
               page === 'consoles' ? 'Approve consoles and choose their download access.' :
                 'Your catalog and Store at a glance.'}</p></div>
           {page !== 'native-store' && <button className="btn btn-soft btn-small" disabled={busy}
@@ -136,6 +139,7 @@ export default function App() {
         {page === 'catalog' && catalog && <Catalog catalog={catalog} scanEnabled={scan !== null}
           refresh={refresh} reportError={setError} reportNotice={setNotice} />}
         {page === 'native-store' && <NativeStoreEditor />}
+        {page === 'downloads' && <Downloads />}
         {page === 'consoles' && <ConsoleAccess consoles={consoles} groups={groups}
           refresh={refresh} reportError={setError} reportNotice={setNotice} />}
       </main>

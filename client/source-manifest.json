@@ -45,7 +45,7 @@
     "apps/kfc-store-broker/src/session_handoff_protocol.c": "af4e4b1679c8e49676c18259f1c6ab59286ec60c18d70401bf9d0dbd1a6f2233",
     "apps/kfc-store-broker/src/transport.cpp": "496039518f6ff3324bb3f6907665b6918a2239f37934415411c7e647d84ef043",
     "apps/kfc-store-ems/build-runtime.js": "76f0e7d6a382345a330b2298fb8021b47e50ab74cd469f867dea2a1cdb6de461",
-    "apps/kfc-store-ems/full-overlay.js": "f5953ba9c28a4576b2c566e2ccc09f0e21218ec866f4a221c4f0eebfa68c6c41",
+    "apps/kfc-store-ems/full-overlay.js": "91ecd24cb59bded389f8e7cde43678ec5ad0fb6332006d83ef8f3991309a93b1",
     "apps/kfc-store-ems/package-lock.json": "a7a50debf6f80a97632f015f718c2c4f4813ee00aaa34935a81994db91d1e150",
     "apps/kfc-store-ems/package.json": "d17f9856852b7134bf4c36e81237930199567d3f2c50e511976a6384a08de319",
     "apps/native-store-client/CMakeLists.txt": "00927ce5bc7aaf0645a5019fd647a64f88573174ed5d72a1c5b3462fe840d292",

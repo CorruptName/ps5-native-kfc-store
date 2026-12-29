@@ -533,6 +533,8 @@ function createApp(config) {
 
   async function adminRoutes(req, res, route, method) {
     requireAdmin(req);
+    if (route === "/api/admin/installs" && method === "GET")
+      return send(res, 200, { items: installs.listAll() });
     if (route === "/api/admin/compatibility-report" && method === "POST") {
       const input = await body(req);
       if (Object.keys(input).length !== 1 ||

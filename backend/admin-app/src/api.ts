@@ -261,6 +261,7 @@ export const api = {
   updatePackage: (id: string, patch: Record<string, unknown>) =>
     request<unknown>(`/api/admin/packages/${encodeURIComponent(id)}`, { method: 'PATCH', body: json(patch) }),
   consoles: () => request<{ items: StoreConsole[] }>('/api/admin/consoles'),
+  installs: () => request<{ items: AdminInstall[] }>('/api/admin/installs'),
   updateConsole: (id: string, patch: Record<string, unknown>) =>
     request<{ console: StoreConsole }>(`/api/admin/consoles/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: json(patch) }),
@@ -329,6 +330,19 @@ export interface StoreConsole {
   effectivePermissions: string[];
   createdAt: string;
   lastSeenAt?: string | null;
+}
+export interface AdminInstall {
+  id: string;
+  consoleId: string;
+  name: string;
+  platform: string;
+  phase: 'queued' | 'downloading' | 'submitted' | 'failed' | 'canceled';
+  bytes: number;
+  total: number;
+  progress: number;
+  speedBytesPerSecond: number;
+  stalled: boolean;
+  error: string;
 }
 export interface StoreGroup {
   id: string;

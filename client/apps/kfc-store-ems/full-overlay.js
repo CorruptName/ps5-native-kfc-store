@@ -466,6 +466,39 @@ function installQueuePosition(productId) {
   return item ? item.position : 0;
 }
 
+// Native status already reports cumulative transferred bytes. Keep a short
+// local window so the rate works with both the standalone and full-shop
+// backends, without adding another request on every Store page refresh.
+let transferRateSamples = { productId: "", total: 0, points: [] };
+function transferRateMBps(productId, bytes, total) {
+  const now = Date.now();
+  if (!integer(now) || now < 0) return null;
+  let points = transferRateSamples.points;
+  const last = points[points.length - 1];
+  if (transferRateSamples.productId !== productId ||
+      transferRateSamples.total !== total ||
+      last && (now < last.time || now - last.time > 12000 ||
+        bytes < last.bytes)) {
+    points = [{ time: now, bytes }];
+    transferRateSamples = { productId, total, points };
+    return null;
+  }
+  if (!last || now > last.time &&
+      (bytes !== last.bytes || now - last.time >= 1000)) {
+    points.push({ time: now, bytes });
+  } else if (last && now === last.time && bytes > last.bytes) {
+    last.bytes = bytes;
+  }
+  while (points.length > 2 && now - points[1].time >= 5000)
+    points.shift();
+  if (points.length < 2) return null;
+  const elapsed = now - points[0].time;
+  const delta = bytes - points[0].bytes;
+  if (elapsed < 750 || delta < 0) return null;
+  const mbps = delta * 1000 / elapsed / 1000000;
+  return isFinite(mbps) && mbps <= 1000 ? mbps.toFixed(1) : null;
+}
+
 function installProgress(productId, state) {
   const value = root.__kfcStoreInstallStateV1;
   if (state !== "transferring" || value?.productId !== productId ||
@@ -475,7 +508,8 @@ function installProgress(productId, state) {
       value.total > 9007199254740991) return null;
   return { percent: value.progress,
     downloadedMiB: Math.floor(value.bytes / 1048576),
-    totalMiB: Math.floor(value.total / 1048576) };
+    totalMiB: Math.floor(value.total / 1048576),
+    rateMBps: transferRateMBps(productId, value.bytes, value.total) };
 }
 
 function installLabel(account, state) {
@@ -675,7 +709,9 @@ function detailView(product, categoryId, content = {}) {
   if (progress) children.push(component(productId, "install-progress", "SIMPLE-TEXT",
     infoX, buttonY + 162, 2, infoWidth, 34,
     { text: `Downloaded ${progress.downloadedMiB} of ${progress.totalMiB} MiB` +
-      ` (${progress.percent}%)`, isFocusable: false, isButton: false,
+      ` (${progress.percent}%)` +
+      (progress.rateMBps === null ? "" : ` \u00b7 ${progress.rateMBps} MB/s`),
+      isFocusable: false, isButton: false,
       fontSize: "SizeXSmall" }));
   return {
     id: viewId, type: "STORE_STANDARD_VIEW", entityType: "VIEW",
@@ -748,7 +784,8 @@ function confirmationView(product, categoryId) {
     checking: "The console has not confirmed this install yet. Please wait.",
     accepted: "Your install request was accepted by the console.",
     transferring: progress ?
-      `${progress.downloadedMiB} of ${progress.totalMiB} MiB transferred` :
+      `${progress.downloadedMiB} of ${progress.totalMiB} MiB transferred` +
+      (progress.rateMBps === null ? "" : ` \u00b7 ${progress.rateMBps} MB/s`) :
       "The package is transferring to the console.",
     finalizing: "Transfer complete. Waiting for the console to finish.",
     completed: "This package finished installing on this console.",
@@ -3828,6 +3865,7 @@ function uninstall() {
   installed = null;
   lastError = "";
   pendingLiveReplacement = null;
+  transferRateSamples = { productId: "", total: 0, points: [] };
 }
 
 const api = {

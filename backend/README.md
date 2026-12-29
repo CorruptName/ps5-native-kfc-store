@@ -106,7 +106,8 @@ custom folders, and optional artwork.
 - An administrator REST API for catalog data, Store layouts, console access,
   and permission groups. The `/admin` page uses the same Native Store layout
   editor as the full KFC backend, with automatic previews and revision history.
-  It also shows scan progress, discovered packages, and console access.
+  It also shows scan progress, discovered packages, console access, and a
+  Downloads page with live transfer rates in MB/s.
 
 ### Screenshots from the working native Store overlay
 
