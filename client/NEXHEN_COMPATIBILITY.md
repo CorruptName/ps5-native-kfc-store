@@ -23,7 +23,9 @@ ready. Wait for its catalog-ready notification before opening Store. This
 setting disables nexHEN's ShellUI features, including its toolbox and folders;
 its daemon and HEN services remain available according to nexHEN's
 [configuration guide](https://github.com/ItsJokerZz/nexHEN/blob/c8c04e5f5341e568cd44eaf33918e67bade279f9/docs/configuration.md).
-This combination has not yet received a console validation run.
+The user confirmed that the Store works on the firmware 13.20 console after
+turning off nexHEN's ShellUI injection and restarting. That is one observed
+console run; it does not validate simultaneous nexHEN ShellUI features.
 
 ## Why automatic chaining is disabled
 
@@ -35,3 +37,12 @@ KFC client through nexHEN's ShellUI plugin autoload does not provide a shared
 RunScript hook or an ownership contract. Safe simultaneous ShellUI support
 requires a cooperative callback in nexHEN or a separate verified Store hook
 point; neither is available in the current client.
+
+## Full ShellUI coexistence
+
+nexHEN also owns `Sce.PlayStation.PUI.Application.Update/0`, which the current
+KFC Install gate uses to obtain a fresh UI-thread scene sample. A narrow
+`RunScript` opt-out would restore the catalog, Search and Cart paths but would
+not enable Install. Disabling nexHEN's `Update` detour would remove much of its
+frame-driven toolbox behavior. [This proposal](NEXHEN_HOOK_API_PROPOSAL.md)
+describes a shared callback API for both hooks and safe reinjection.
