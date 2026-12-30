@@ -1,0 +1,68 @@
+name: Publish optional Store bundle probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing project release to add the diagnostic asset to
+        required: true
+        default: v0.2.0
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'Movinggun/ps5-native-kfc-store'
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      # Upload this exact tested blob to the repository before manual dispatch.
+      # This is a one-shot diagnostic; never substitute NativeStore.elf.
+      # Fill these only after committing and checking the rebuilt ELF blob.
+      # The source changed when firmware and decrypted-file hashes were added.
+      PROBE_BLOB_SHA: SET_TESTED_BLOB_SHA
+      PROBE_SHA256: SET_TESTED_ELF_SHA256
+      PROBE_BYTES: '0'
+      PROBE_SOURCE_SHA256: SET_TESTED_SOURCE_SHA256
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require a checked diagnostic asset
+        run: |
+          if [[ "$PROBE_BLOB_SHA" == SET_* || "$PROBE_SHA256" == SET_* ||
+                "$PROBE_SOURCE_SHA256" == SET_* || "$PROBE_BYTES" == 0 ]]; then
+            echo '::error::Commit and verify the rebuilt probe ELF, then update all four pinned values.'
+            exit 1
+          fi
+      - name: Retrieve and verify the optional ELF
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$PROBE_SOURCE_SHA256" client/apps/store-rnps-probe/main.c | sha256sum --check
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/$PROBE_BLOB_SHA" --jq '.content' | base64 --decode > StoreRnpsProbe.elf
+          test "$(git hash-object StoreRnpsProbe.elf)" = "$PROBE_BLOB_SHA"
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import struct
+          from pathlib import Path
+
+          data = Path('StoreRnpsProbe.elf').read_bytes()
+          if (len(data) != int(os.environ['PROBE_BYTES']) or
+                  data[:9] != b'\x7fELF\x02\x01\x01\x00\x00' or
+                  struct.unpack_from('<H', data, 18)[0] != 62 or
+                  struct.unpack_from('<Q', data, 24)[0] == 0 or
+                  struct.unpack_from('<H', data, 56)[0] != 4 or
+                  hashlib.sha256(data).hexdigest() != os.environ['PROBE_SHA256']):
+              raise SystemExit('Probe ELF size, format, or hash mismatch')
+          PY
+          printf '%s  StoreRnpsProbe.elf\n' "$PROBE_SHA256" > StoreRnpsProbe.elf.sha256
+          sha256sum --check StoreRnpsProbe.elf.sha256
+      - name: Add the separate diagnostic assets to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" StoreRnpsProbe.elf StoreRnpsProbe.elf.sha256 \
+            --repo "$GITHUB_REPOSITORY"

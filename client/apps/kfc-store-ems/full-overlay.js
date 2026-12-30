@@ -4,6 +4,15 @@
 (function (root) {
 "use strict";
 
+// A Store executor may evaluate model stages more than once. Retain the
+// overlay instance that owns any live wrappers and cached native state.
+if (root && root.KfcFullOverlay &&
+    root.KfcFullOverlay.__kfcFullOverlayRuntimeV1 === true) {
+  if (typeof module !== "undefined" && module.exports)
+    module.exports = root.KfcFullOverlay;
+  return;
+}
+
 const KFC_NAMESPACE = "d3ba67aa9cdd4f2d87c952e78370e9e3";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PRODUCT = /^KF0000-KFCB00000_00-[0-9A-F]{16}$/;
@@ -353,30 +362,36 @@ function nativeFormDisplayState(mode) {
     message };
 }
 
+function installObserverReady() {
+  try {
+    const observer = root.__kfcStoreInstallPressObserverV1;
+    const status = observer && typeof observer.status === "function" ?
+      observer.status() : null;
+    return status?.state === "ready" &&
+      (root.__kfcStoreRuntimeFamilyActionCandidateV1 !== true ||
+        status.nativeFresh === true);
+  } catch (_) { return false; }
+}
+
 function installDisplayState(productId, account) {
   const value = root.__kfcStoreInstallStateV1;
   const state = value && typeof value === "object" && !Array.isArray(value) ?
     value.state : "unavailable";
   if (account.state !== "signed_in") return "unavailable";
+  if (!value || state === "checking_availability")
+    return "checking_availability";
   if (value?.pendingProductId === productId &&
-      value.pendingKind === "queue") return value.pendingPhase === "checking" ?
-        "queue_checking" : "queue_submitting";
+      value.pendingKind === "queue") return value.pendingPhase === "unconfirmed" ?
+        "queue_unconfirmed" : value.pendingPhase === "checking" ?
+          "queue_checking" : "queue_submitting";
   if (value?.rejectedProductId === productId) {
     if (value.queueOpen !== true) return "unavailable";
-    try {
-      const observer = root.__kfcStoreInstallPressObserverV1;
-      if (observer && typeof observer.status === "function" &&
-          observer.status()?.state === "ready") return "retry_ready";
-    } catch (_) { /* An inactive observer cannot authorize a retry. */ }
+    if (installObserverReady()) return "retry_ready";
     return "unavailable";
   }
   if (value?.productId === productId && state === "failed" &&
       value.queueOpen === true) {
-    try {
-      const observer = root.__kfcStoreInstallPressObserverV1;
-      if (observer && typeof observer.status === "function" &&
-          observer.status()?.state === "ready") return "retry_ready";
-    } catch (_) { /* A failed observer never enables a retry. */ }
+    if (installObserverReady()) return "retry_ready";
   }
   if (installQueuePosition(productId) > 0) return "queued";
   // Only the native installed-title probe can rearm a completed package.
@@ -389,7 +404,7 @@ function installDisplayState(productId, account) {
       const observer = root.__kfcStoreInstallPressObserverV1;
       const observed = observer && typeof observer.status === "function" ?
         observer.status() : null;
-      if (observed?.state === "ready" &&
+      if (installObserverReady() &&
           Array.isArray(observed.reinstallableProductIds) &&
           observed.reinstallableProductIds.indexOf(productId) !== -1) {
         if (["accepted", "transferring", "finalizing"].indexOf(state) !== -1 &&
@@ -403,6 +418,9 @@ function installDisplayState(productId, account) {
       ["dispatching", "submitting", "checking", "accepted", "transferring", "finalizing",
         "completed", "uncertain", "failed"].indexOf(state) !== -1)
     return state;
+  if (Array.isArray(value?.failedQueueItems) &&
+      value.failedQueueItems.some(entry => entry?.productId === productId))
+    return "queue_failed";
   if (Array.isArray(value?.completedProductIds) &&
       value.completedProductIds.indexOf(productId) !== -1) return "completed";
   if (value?.pendingProductId && value.pendingProductId !== productId)
@@ -410,13 +428,14 @@ function installDisplayState(productId, account) {
   if (state === "armed" && typeof value.untilMs === "number" &&
       isFinite(value.untilMs) && value.untilMs >= Date.now() &&
       value.untilMs - Date.now() <= 120000) {
-    try {
-      const observer = root.__kfcStoreInstallPressObserverV1;
-      if (observer && typeof observer.status === "function" &&
-          observer.status()?.state === "ready") return "ready";
-    } catch (_) { /* A failed observer never makes the CTA ready. */ }
+    if (root.__kfcStoreRuntimeFamilyActionCandidateV1 === true &&
+        value.queueOpen !== true) return "checking_availability";
+    if (installObserverReady()) return "ready";
   }
   if (state === "ready") {
+    if (value.queueOpen !== true) return "unavailable";
+    if (root.__kfcStoreRuntimeFamilyActionCandidateV1 === true &&
+        !installObserverReady()) return "checking_availability";
     if (typeof value.untilMs === "number" &&
         (!isFinite(value.untilMs) || value.untilMs < Date.now() ||
          value.untilMs - Date.now() > 120000)) return "unavailable";
@@ -424,19 +443,11 @@ function installDisplayState(productId, account) {
   }
   if (value?.queueOpen === true &&
       ["accepted", "transferring", "finalizing"].indexOf(state) !== -1) {
-    try {
-      const observer = root.__kfcStoreInstallPressObserverV1;
-      if (observer && typeof observer.status === "function" &&
-          observer.status()?.state === "ready") return "queue_ready";
-    } catch (_) { /* The action stays unavailable without a live observer. */ }
+    if (installObserverReady()) return "queue_ready";
   }
   if (value?.queueOpen === true &&
       ["completed", "failed"].indexOf(state) !== -1) {
-    try {
-      const observer = root.__kfcStoreInstallPressObserverV1;
-      if (observer && typeof observer.status === "function" &&
-          observer.status()?.state === "ready") return "ready";
-    } catch (_) { /* The action stays unavailable without a live observer. */ }
+    if (installObserverReady()) return "ready";
   }
   if (["dispatching", "submitting", "checking", "accepted", "transferring", "finalizing",
     "uncertain"].indexOf(state) !== -1 &&
@@ -455,12 +466,62 @@ function installQueuePosition(productId) {
   return item ? item.position : 0;
 }
 
+// Native status already reports cumulative transferred bytes. Keep a short
+// local window so the rate works with both the standalone and full-shop
+// backends, without adding another request on every Store page refresh.
+let transferRateSamples = { productId: "", total: 0, points: [] };
+function transferRateMBps(productId, bytes, total) {
+  const now = Date.now();
+  if (!integer(now) || now < 0) return null;
+  let points = transferRateSamples.points;
+  const last = points[points.length - 1];
+  if (transferRateSamples.productId !== productId ||
+      transferRateSamples.total !== total ||
+      last && (now < last.time || now - last.time > 12000 ||
+        bytes < last.bytes)) {
+    points = [{ time: now, bytes }];
+    transferRateSamples = { productId, total, points };
+    return null;
+  }
+  if (!last || now > last.time &&
+      (bytes !== last.bytes || now - last.time >= 1000)) {
+    points.push({ time: now, bytes });
+  } else if (last && now === last.time && bytes > last.bytes) {
+    last.bytes = bytes;
+  }
+  while (points.length > 2 && now - points[1].time >= 5000)
+    points.shift();
+  if (points.length < 2) return null;
+  const elapsed = now - points[0].time;
+  const delta = bytes - points[0].bytes;
+  if (elapsed < 750 || delta < 0) return null;
+  const mbps = delta * 1000 / elapsed / 1000000;
+  return isFinite(mbps) && mbps <= 1000 ? mbps.toFixed(1) : null;
+}
+
+function installProgress(productId, state) {
+  const value = root.__kfcStoreInstallStateV1;
+  if (state !== "transferring" || value?.productId !== productId ||
+      !integer(value.progress) || value.progress < 0 ||
+      value.progress > 100 || !integer(value.bytes) || value.bytes < 0 ||
+      !integer(value.total) || value.total < value.bytes ||
+      value.total > 9007199254740991) return null;
+  return { percent: value.progress,
+    downloadedMiB: Math.floor(value.bytes / 1048576),
+    totalMiB: Math.floor(value.total / 1048576),
+    rateMBps: transferRateMBps(productId, value.bytes, value.total) };
+}
+
+
 function installLabel(account, state) {
   if (account.state !== "signed_in") return "Install unavailable";
-  return ({ ready: "Install", queue_ready: "Add to queue",
+  return ({ checking_availability: "Checking availability",
+    ready: "Install", queue_ready: "Add to queue",
     retry_ready: "Retry install",
     queue_submitting: "Adding to queue",
     queue_checking: "Checking queue status", queued: "Queued",
+    queue_unconfirmed: "Queue status unconfirmed",
+    queue_failed: "Queue failed",
     dispatching: "Starting install",
     submitting: "Starting install",
     checking: "Checking install status",
@@ -516,12 +577,18 @@ function accountMessage(account, state, productId) {
   ];
   const failure = installFailureMessage(state, productId);
   if (failure) return failure;
-  const detail = ({ ready: "Ready to install from this Store page.",
+
+  const detail = ({ checking_availability:
+      "Checking this console for install access...",
+    ready: "Ready to install from this Store page.",
+
     retry_ready: "The last install attempt failed. Select Retry install to try again.",
     queue_ready: "Another package is installing. Add this one to the queue.",
     queue_submitting: "Sending the queue request to the console...",
     queue_checking: "Check the console queue before trying again.",
+    queue_unconfirmed: "No queue confirmation yet. Check Downloads/Uploads before trying again.",
     queued: `Queued #${installQueuePosition(productId)}.`,
+    queue_failed: "The queued package could not start. Check console Downloads/Uploads before retrying.",
     dispatching: "The console is preparing this package.",
     submitting: "Sending the install request to the console...",
     checking: "Still checking the console's response. Do not press Install again.",
@@ -658,6 +725,15 @@ function detailView(product, categoryId, content = {}) {
       infoX, buttonY + 86 + index * 38, 2, infoWidth, 34,
       { text: line, isFocusable: false, isButton: false, fontSize: "SizeXSmall" }));
   });
+  const progress = installProgress(productId, installState);
+  if (progress) children.push(component(productId, "install-progress", "SIMPLE-TEXT",
+    infoX, buttonY + 162, 2, infoWidth, 34,
+    { text: `Downloaded ${progress.downloadedMiB} of ${progress.totalMiB} MiB` +
+      ` (${progress.percent}%)` +
+      (progress.rateMBps === null ? "" : ` \u00b7 ${progress.rateMBps} MB/s`),
+      isFocusable: false, isButton: false,
+      fontSize: "SizeXSmall" }));
+
   return {
     id: viewId, type: "STORE_STANDARD_VIEW", entityType: "VIEW",
     blueprintId: syntheticUuid(productId, "detail-blueprint"),
@@ -669,19 +745,122 @@ function detailView(product, categoryId, content = {}) {
 }
 
 // Retain the action target ID required by the install dispatcher contract.
-// Its fallback is the game detail, never a separate progress page.
+// Keep upstream progress views available without auto-navigating after acceptance.
 function confirmationView(product, categoryId) {
-  const view = detailView(product, categoryId);
-  view.id = confirmationViewId(product.id);
-  view.blueprintId = syntheticUuid(product.id, "confirmation-blueprint");
-  view.telemetryData.emsViewId = view.id;
-  const backLink = `EMS_VIEW:${detailViewId(product.id)}`;
-  const back = component(product.id, "confirmation-back", "SIMPLE-TEXT",
-    172, 950, 4, 346, 72, {text: "Back to game", isFocusable: true,
-      isButton: true, link: backLink, fontSize: "SizeXSmall"});
-  back.telemetryData.interactLink = backLink;
-  view.children.push(back);
-  return view;
+  const productId = product.id;
+  const viewId = confirmationViewId(productId);
+  const title = text(product.name, "product title");
+  const account = accountDisplayState();
+  const installState = installDisplayState(productId, account);
+  const completedProof = root.__kfcStoreLastCompletedProgressV1;
+  const proofExpiresAt = completedProof?.expiresAt;
+  const lastInstallCompleted = installState === "unavailable" &&
+    (account.state === "signed_in" && account.consoleId ===
+        completedProof?.consoleId ||
+      account.state === "error" &&
+        (!account.consoleId || account.consoleId === completedProof?.consoleId)) &&
+    completedProof?.productId === productId &&
+    typeof proofExpiresAt === "number" && integer(proofExpiresAt) &&
+    proofExpiresAt >= Date.now() &&
+    proofExpiresAt - Date.now() <= 120000;
+  const progress = installProgress(productId, installState);
+  const cover = productImage(product, "GAMEHUB_COVER_ART") ||
+    product.media?.images?.[0] || productImage(product, "PROMO_BROWSE");
+  const heading = lastInstallCompleted ? "Last install completed" :
+    ({ checking_availability: "Checking availability",
+    queue_submitting: "Adding to queue",
+    ready: "Checking install status",
+    queue_ready: "Checking queue status",
+    unavailable: "Install status unavailable",
+    busy: "Another install is in progress",
+    session_unavailable: "Install status unavailable",
+    retry_ready: "Install failed",
+    queue_checking: "Checking queue status",
+    queue_unconfirmed: "Queue status unconfirmed",
+    queued: `Queued #${installQueuePosition(productId)}`,
+    queue_failed: "Queue failed",
+    dispatching: "Starting install",
+    submitting: "Starting install",
+    checking: "Checking install status", accepted: "Installing",
+    transferring: progress ? `Installing \u00b7 ${progress.percent}%` : "Installing",
+    finalizing: "Finishing install", completed: "Installed",
+    failed: "Install failed", uncertain: "Checking installation" })[installState] ||
+    "Install status unavailable";
+  const detail = lastInstallCompleted ?
+    "The console confirmed this install. Live Store status is unavailable." :
+    ({ checking_availability:
+      "Waiting for the console to confirm install access.",
+    queue_submitting:
+      "The console is checking whether this package can join the queue.",
+    ready: "Waiting for the console to confirm this install request.",
+    queue_ready: "Waiting for the console to confirm this queue request.",
+    unavailable: "Return to the package to check whether Install is available.",
+    busy: "Another package is currently installing.",
+    session_unavailable: "Return to the package to check its current status.",
+    retry_ready: installFailureMessage(installState, productId)?.join(" ") ||
+      "Select Back to Store to open the package, then Retry install.",
+    queue_checking: "The console has not confirmed this queue request yet.",
+    queue_unconfirmed: "The console has not confirmed this queue request. Check Downloads/Uploads before trying again.",
+    queued: "The console accepted this package into the install queue.",
+    queue_failed: "The console could not start this queued package. Check Downloads/Uploads before retrying.",
+    dispatching: "The console is preparing this package.",
+    submitting: "The console is checking this package.",
+    checking: "The console has not confirmed this install yet. Please wait.",
+    accepted: "Your install request was accepted by the console.",
+    transferring: progress ?
+      `${progress.downloadedMiB} of ${progress.totalMiB} MiB transferred` +
+      (progress.rateMBps === null ? "" : ` \u00b7 ${progress.rateMBps} MB/s`) :
+      "The package is transferring to the console.",
+    finalizing: "Transfer complete. Waiting for the console to finish.",
+    completed: "This package finished installing on this console.",
+    failed: installFailureMessage(installState, productId)?.join(" ") ||
+      "The console could not finish this install.",
+    uncertain: "Check the console download queue before trying again." })[installState] ||
+    "Return to the package to check its current status.";
+  const returnLink = `EMS_VIEW:${detailViewId(productId)}`;
+  const back = component(productId, "confirmation-back", "SIMPLE-TEXT",
+    590, 665, 3, 346, 72,
+    { text: "Back to Store", isFocusable: true, isButton: true,
+      link: returnLink, fontSize: "SizeXSmall" });
+  back.telemetryData.interactLink = returnLink;
+  const children = [
+    ...(cover ? [component(productId, "confirmation-cover", "IMAGE",
+      172, 280, 1, 300, 300,
+      { imageUrl: imageUrl(cover.url), altText: title, isFocusable: false })] : []),
+    component(productId, "confirmation-title", "SIMPLE-TEXT", 590, 270, 2, 1158, 64,
+      { text: title, isFocusable: false, isButton: false, fontSize: "SizeLarge" }),
+    component(productId, "confirmation-status", "SIMPLE-TEXT", 590, 390, 2, 1158, 64,
+      { text: heading, isFocusable: false, isButton: false, fontSize: "SizeNormal" }),
+    component(productId, "confirmation-detail", "SIMPLE-TEXT", 590, 470, 2, 1158, 50,
+      { text: detail, isFocusable: false, isButton: false, fontSize: "SizeXSmall" }),
+    component(productId, "confirmation-hint", "SIMPLE-TEXT", 590, 540, 2, 1158, 50,
+      { text: lastInstallCompleted ?
+          "Return to the package to check current availability." :
+        ["dispatching", "submitting", "checking", "queue_submitting",
+          "queue_checking"].indexOf(
+          installState) !== -1 ?
+          "Waiting for the console to accept this request." :
+          installState === "retry_ready" ?
+          "This package is not installing." :
+          installState === "queue_failed" ?
+          "Return to the package after checking console status." :
+          installState === "queue_unconfirmed" ?
+          "Check Downloads/Uploads before trying again." :
+          ["completed", "failed", "uncertain"].indexOf(installState) !== -1 ?
+          "You can browse more packages." :
+          "You can browse while installation continues.",
+        isFocusable: false, isButton: false, fontSize: "SizeXSmall" }),
+    back
+  ];
+  return {
+    id: viewId, type: "STORE_STANDARD_VIEW", entityType: "VIEW",
+    blueprintId: syntheticUuid(productId, "confirmation-blueprint"),
+    attributes: { width: 1920, height: 1080, offsetX: 0, offsetY: 0, offsetZ: 0,
+      reportingName: "KFC install progress", fixedExperience: false, fixedVC: false },
+    extendedAttributes: { pixelDensity: 2 }, children, hasExperiment: false,
+    telemetryData: { emsViewId: viewId }, criteriaGroups: { text: "" }
+  };
+
 }
 
 function buildDetailViews(storeSafe, contentByProductId = {}, browseCategoryId =
@@ -831,6 +1010,9 @@ function nativeInstallQueueSnapshot() {
   const value = root.__kfcStoreInstallStateV1;
   if (!value || typeof value !== "object" || Array.isArray(value) ||
       !Array.isArray(value.queue) || value.queue.length > 64) return null;
+  const failed = value.failedQueueItems === undefined ? [] :
+    value.failedQueueItems;
+  if (!Array.isArray(failed) || failed.length > 16) return null;
   const seen = new SimpleSet();
   const active = ["accepted", "transferring", "finalizing"].indexOf(value.state) !== -1 &&
     PRODUCT.test(value.productId || "") ? value.productId : null;
@@ -843,10 +1025,22 @@ function nativeInstallQueueSnapshot() {
         entry.productId === active) return null;
     seen.add(entry.productId);
   }
+  const failedSeen = new SimpleSet();
+  for (const entry of failed) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+        Object.keys(entry).length !== 3 ||
+        !/^[0-9a-f]{16}$/.test(entry.sequence || "") ||
+        !PRODUCT.test(entry.productId || "") ||
+        !["account_changed", "native_state_changed", "product_absent",
+          "title_or_scene_changed", "native_rejected"].includes(
+            entry.reason) || failedSeen.has(entry.sequence)) return null;
+    failedSeen.add(entry.sequence);
+  }
   const progress = value.state === "transferring" &&
     integer(value.progress) && value.progress >= 0 && value.progress <= 100 ?
     value.progress : null;
-  return { active, state: value.state, progress, waiting: value.queue };
+  return { active, state: value.state, progress,
+    waiting: value.queue, failed };
 }
 
 function savedSnapshot() {
@@ -954,6 +1148,11 @@ function buildUtilityViews(categoryId, categoryResponses = [], storeSafe = null,
       nativeQueue.progress !== null ?
       `Installing - ${nativeQueue.progress}%` : "Installing");
   }
+  if (nativeQueue) for (const entry of nativeQueue.failed)
+    if (entry.productId !== nativeQueue.active &&
+        !nativeQueue.waiting.some(waiting =>
+          waiting.productId === entry.productId))
+      addCartEntry(entry.productId, "Queue failed - check console status");
   if (nativeQueue) for (const entry of nativeQueue.waiting)
     addCartEntry(entry.productId, `Queued #${entry.position}`);
   if (queue) for (const item of queue.items) {
@@ -997,13 +1196,15 @@ function buildUtilityViews(categoryId, categoryResponses = [], storeSafe = null,
       "Saved packages are unavailable. Reopen the Store to retry." :
       saved.items.length ? "Your saved packages. Reopen the Store to refresh." :
       "No saved packages yet."],
-    ["cart", "KFC install queue", visibleWaiting ?
+    ["cart", "KFC install queue", nativeQueue?.failed.length ?
+      "A queued package could not start. Check Downloads/Uploads before retrying." :
+      visibleWaiting ?
       "Waiting packages start after the current install finishes." :
       cartEntries.length ?
       "Install activity on this console." :
-      !queue ?
+      !queue && !nativeQueue ?
       "Queue status is unavailable. Reopen the Store to retry." :
-      !queue.online ? "The download service is offline." :
+      queue && !queue.online ? "The download service is offline." :
       "No installs yet. Browse packages to get started."]
   ];
   return copy.map(([kind, title, description]) => {
@@ -1116,8 +1317,9 @@ function buildUtilityViews(categoryId, categoryResponses = [], storeSafe = null,
            account.consoleId) ? 520 :
           (kind === "wishlist" && account.state === "signed_out" &&
            nativeLoginArmed()) ? 520 :
-          (kind === "cart" && queue || kind === "wishlist" && saved) ?
-            930 : 380) +
+          kind === "cart" && cartEntries.length ?
+            Math.min(930, 382 + Math.ceil(Math.min(cartEntries.length, 8) / 2) * 143) :
+          kind === "wishlist" && saved?.items.length ? 930 : 380) +
           index * 104, 1, 640, 72,
         { text: shortcut.title, isFocusable: true, isButton: true,
           link: target, fontSize: "SizeNormal" });
@@ -1976,7 +2178,12 @@ const V2_POOLS = ["auto", "all", "base", "ps5", "ps4", "update", "dlc", "extras"
 // native Store on console. Keep the stock Store composition until a separate
 // console-verified renderer is available. A v2-only response still receives
 // the default stock layout, so a server mismatch cannot break the Store view.
-const ENABLE_SYNTHETIC_V2_SCENE = false;
+// A cold Store trial may explicitly opt into flexible geometry after its
+// adapter has accepted the v2 projection. Ordinary and stock-slot Store
+// paths retain their existing behavior.
+function syntheticV2SceneEnabled() {
+  return root?.__kfcStoreEnableV2VisualTrialV1 === true;
+}
 
 function v2ExactKeys(value, keys) {
   return !!value && typeof value === "object" && !Array.isArray(value) &&
@@ -2086,6 +2293,90 @@ function validateV2Layout(layout, products) {
   return layout;
 }
 
+// V1 describes the published Store slots and product rules, but carries no
+// panel geometry. On a cold profile, make a bounded visual approximation from
+// those validated slots so the inline renderer can show artwork without an
+// active v2 projection. This does not change the saved layout or enable any
+// product action. A real v2 projection always takes precedence.
+function v2VisualId(value, ordinal) {
+  const slug = String(value).toLowerCase().replace(/[^a-z0-9-]/g, "-")
+    .replace(/-+/g, "-").replace(/^-|-$/g, "");
+  const base = /^[a-z]/.test(slug) ? slug : "slot-" + slug;
+  return base.slice(0, 35) + "-" + ordinal;
+}
+
+function v1VisualType(tabId, sectionKey) {
+  const slot = sectionKey.slice(tabId.length + 1);
+  if (slot === "LATESTNAVMUSTSEE") return "hero";
+  if (slot === tabId || /BYMOODGENRE/i.test(slot)) return "grid";
+  return /NAV(?:WHATSHOT|FEATURED|FEAT|CURT|EDIT|FTP|TOP)|BILLBOARD|PROMO|SPOTLIGHT|CAMPAIGN/i
+    .test(slot) ? "banner" : "shelf";
+}
+
+function deriveV2VisualLayoutFromV1(layout, products) {
+  if (!v2ExactKeys(layout, ["version", "tabs", "sections"]) ||
+      layout.version !== 1 || !Array.isArray(layout.tabs) ||
+      !Array.isArray(layout.sections) || layout.tabs.length < 1 ||
+      layout.tabs.length > 12 || layout.sections.length < 1 ||
+      layout.sections.length > 96 ||
+      v2Utf8Bytes(JSON.stringify(layout)) > 65536)
+    throw new TypeError("invalid native Store v1 visual layout");
+  const tabs = [];
+  const sourceIds = new SimpleSet();
+  const sectionKeys = new SimpleSet();
+  for (let index = 0; index < layout.tabs.length; ++index) {
+    const tab = layout.tabs[index];
+    if (!v2ExactKeys(tab, ["id", "label", "visible"]) ||
+        typeof tab.id !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9_+.-]{0,39}$/.test(tab.id) ||
+        sourceIds.has(tab.id) || !v2Copy(tab.label, 40) ||
+        !tab.label || typeof tab.visible !== "boolean")
+      throw new TypeError("invalid native Store v1 visual tab");
+    sourceIds.add(tab.id);
+    tabs.push({ id: v2VisualId(tab.id, index + 1), label: tab.label,
+      visible: tab.visible, sections: [] });
+  }
+  for (let index = 0; index < layout.sections.length; ++index) {
+    const section = layout.sections[index];
+    const slash = section && typeof section.key === "string" ?
+      section.key.indexOf("/") : -1;
+    const tabId = slash > 0 ? section.key.slice(0, slash) : "";
+    const sourceTab = find(layout.tabs, tab => tab.id === tabId);
+    const tabIndex = sourceTab ? layout.tabs.indexOf(sourceTab) : -1;
+    if (!v2ExactKeys(section, ["key", "title", "visible",
+          "featuredProductId", "headline", "summary", "artworkMode",
+          "pool", "pinnedProductIds", "excludedProductIds", "includeNew",
+          "limit"]) || slash < 1 ||
+        section.key.indexOf("/", slash + 1) !== -1 ||
+        !/^[A-Za-z0-9][A-Za-z0-9_+.-]{0,39}$/.test(
+          section.key.slice(slash + 1)) ||
+        sectionKeys.has(section.key) || tabIndex < 0 ||
+        !v2Copy(section.title, 80) || !section.title ||
+        !v2Copy(section.headline, 80) || !v2Copy(section.summary, 280) ||
+        typeof section.visible !== "boolean" ||
+        !Array.isArray(section.pinnedProductIds) ||
+        !Array.isArray(section.excludedProductIds) ||
+        typeof section.includeNew !== "boolean")
+      throw new TypeError("invalid native Store v1 visual section");
+    sectionKeys.add(section.key);
+    const type = v1VisualType(tabId, section.key);
+    tabs[tabIndex].sections.push({
+      id: v2VisualId(section.key.slice(slash + 1), index + 1),
+      type,
+      title: section.title, headline: section.headline,
+      summary: section.summary, visible: section.visible,
+      layout: { width: "full", height: type === "grid" ? "standard" :
+        "compact", columns: 4 },
+      featuredProductId: section.featuredProductId,
+      artworkMode: section.artworkMode, pool: section.pool,
+      pinnedProductIds: section.pinnedProductIds.slice(),
+      excludedProductIds: section.excludedProductIds.slice(),
+      includeNew: section.includeNew, limit: section.limit
+    });
+  }
+  return validateV2Layout({ version: 2, tabs }, products);
+}
+
 function selectV2Products(section, products) {
   const eligible = products.filter(product =>
     section.excludedProductIds.indexOf(product.id) === -1);
@@ -2136,9 +2427,56 @@ function packV2Rows(tabId, sections) {
   return rows;
 }
 
+function v1VisualSlots(source, derived, products) {
+  if (JSON.stringify(deriveV2VisualLayoutFromV1(source, products)) !==
+      JSON.stringify(derived))
+    throw new TypeError("native Store v1 visual slots changed");
+  const tabIds = new SimpleMap(source.tabs.map((tab, index) =>
+    [tab.id, derived.tabs[index].id]));
+  const slots = new SimpleMap();
+  for (let index = 0; index < source.sections.length; ++index) {
+    const section = source.sections[index];
+    const slash = section.key.indexOf("/");
+    const tabId = tabIds.get(section.key.slice(0, slash));
+    const id = v2VisualId(section.key.slice(slash + 1), index + 1);
+    slots.set(tabId + "/" + id, { key: section.key, section,
+      ordinal: index });
+  }
+  return slots;
+}
+
+function selectV1VisualProducts(slot, products) {
+  const section = slot.section;
+  const recipe = DRAFT_SHELVES[slot.key] ||
+    { pool: "base", offset: slot.ordinal * 5, limit: 12 };
+  const eligible = eligibleSectionProducts(products, section);
+  const base = eligible.filter(product => product.packageKind === "base");
+  const pool = section.pool === "auto" ? recipe.pool : section.pool;
+  const automatic = pool === "all" ? eligible :
+    pool === "base" ? base :
+    pool === "ps5" || pool === "ps4" ? base.filter(product =>
+      (product.targetPlatforms || []).indexOf(pool.toUpperCase()) !== -1) :
+    pool === "extras" ? eligible.filter(product =>
+      product.packageKind === "update" || product.packageKind === "dlc") :
+    eligible.filter(product => product.packageKind === pool);
+  const byId = new SimpleMap(products.map(product => [product.id, product]));
+  const pinned = section.pinnedProductIds.map(id => byId.get(id));
+  const selected = section.includeNew ? pinned.concat(automatic.filter(product =>
+    section.pinnedProductIds.indexOf(product.id) === -1)) : pinned;
+  if (!selected.length) return null;
+  const offset = pinned.length || section.pool !== "auto" ? 0 :
+    recipe.offset || 0;
+  const limit = section.limit === null && section.pool === "auto" ?
+    recipe.limit : section.limit;
+  const items = rotateTake(selected, offset, limit);
+  return { items, featured: byId.get(section.featuredProductId) || items[0] };
+}
+
 function buildV2Plan(storeSafe) {
   const products = productsFromStoreSafe(storeSafe);
   const layout = validateV2Layout(storeSafe.nativeStoreLayoutV2, products);
+  const v1Slots = storeSafe.nativeStoreLayout ?
+    v1VisualSlots(storeSafe.nativeStoreLayout, layout, products) : null;
   const browseCategoryId = syntheticUuid("all", "v2-category");
   const definitions = [{ categoryId: browseCategoryId,
     title: "All KFC packages", productIds: products.map(product => product.id) }];
@@ -2148,15 +2486,22 @@ function buildV2Plan(storeSafe) {
     const sections = [];
     for (const section of tab.sections) {
       if (!section.visible) continue;
-      const selected = selectV2Products(section, products);
-      if (!selected) continue;
       const key = tab.id + "/" + section.id;
+      const v1Slot = v1Slots?.get(key);
+      if (v1Slots && !v1Slot)
+        throw new TypeError("native Store v1 visual slot is missing");
+      const selected = v1Slot ?
+        selectV1VisualProducts(v1Slot, products) :
+        selectV2Products(section, products);
+      if (!selected) continue;
       const categoryId = syntheticUuid(key, "v2-category");
       definitions.push({ categoryId, title: section.title,
         productIds: selected.items.map(product => product.id) });
       sections.push({ setting: section, key, categoryId,
         viewId: syntheticUuid(key, "v2-section-view"),
-        items: selected.items, featured: selected.featured });
+        items: selected.items, featured: selected.featured,
+        ...(v1Slot ? { visualV1Fallback: true,
+          sourceKey: v1Slot.key } : {}) });
     }
     if (sections.length) tabs.push({ setting: tab, sections,
       rows: packV2Rows(tab.id, sections) });
@@ -2438,7 +2783,7 @@ function buildDraftPlan(experience, storeSafe) {
     ...(visibleLayout ? { nativeStoreLayout: visibleLayout } : {}) };
 }
 
-function v2Artwork(product, mode, width, height, card) {
+function v2ArtworkSource(product, mode, width, height, card) {
   const cover = productImage(product, "GAMEHUB_COVER_ART") ||
     product.media?.images?.[0];
   const campaign = exactArtwork(product, width, height) ||
@@ -2455,7 +2800,62 @@ function v2Artwork(product, mode, width, height, card) {
       [campaign, hero, tile, cover];
   const image = find(choices, item => !!item?.url);
   if (!image) throw new TypeError("native Store v2 package lacks artwork");
-  return imageUrl(image.url);
+  return image;
+}
+
+function v2Artwork(product, mode, width, height, card) {
+  return imageUrl(v2ArtworkSource(product, mode, width, height, card).url);
+}
+
+function v1VisualImageRatio(image, card) {
+  const filename = /(?:^|[-_/])([1-9][0-9]{1,3})x([1-9][0-9]{1,3})(?=[.?#/]|$)/i
+    .exec(image.url || "");
+  if (filename) {
+    const ratio = Number(filename[1]) / Number(filename[2]);
+    if (ratio >= 0.35 && ratio <= 4) return ratio;
+  }
+  if (image.type === "GAMEHUB_COVER_ART" || image.type === "MASTER")
+    return 1;
+  if (image.type === "HERO_BANNER" || image.type === "PROMO_BROWSE" ||
+      image.type === "PROMO_THUMBNAIL") return 16 / 9;
+  if (image.type === "PROMO_PANEL") return 1576 / 600;
+  return card ? 1 : 16 / 9;
+}
+
+function v1VisualContain(image, x, y, width, height, card) {
+  const ratio = v1VisualImageRatio(image, card);
+  let imageWidth = width;
+  let imageHeight = Math.floor(width / ratio);
+  if (imageHeight > height) {
+    imageHeight = height;
+    imageWidth = Math.floor(height * ratio);
+  }
+  imageWidth = Math.max(1, Math.min(width, imageWidth));
+  imageHeight = Math.max(1, Math.min(height, imageHeight));
+  return { x: x + Math.floor((width - imageWidth) / 2),
+    y: y + Math.floor((height - imageHeight) / 2),
+    width: imageWidth, height: imageHeight };
+}
+
+function v1VisualCardArt(product, mode, width, height) {
+  if (mode !== "auto") return v2ArtworkSource(product, mode,
+    width, height, true);
+  const choices = [productImage(product, "PROMO_BROWSE"),
+    exactArtwork(product, 370, 209),
+    productImage(product, "PROMO_PANEL"),
+    productImage(product, "HERO_BANNER"),
+    productImage(product, "GAMEHUB_COVER_ART"),
+    product.media?.images?.[0]];
+  const target = width / height;
+  let best = null;
+  let score = Infinity;
+  for (const image of choices) {
+    if (!image?.url) continue;
+    const next = Math.abs(Math.log(v1VisualImageRatio(image, true) / target));
+    if (next < score) { best = image; score = next; }
+  }
+  if (!best) throw new TypeError("native Store v1 visual card lacks artwork");
+  return best;
 }
 
 function v2Button(key, role, label, x, y, width, target) {
@@ -2467,7 +2867,110 @@ function v2Button(key, role, label, x, y, width, target) {
   return button;
 }
 
+function v1VisualHeight(entry) {
+  if (/BYMOODGENRE/i.test(entry.sourceKey)) return 1080;
+  if (entry.setting.type === "hero") return 648;
+  if (entry.setting.type === "grid") return 824;
+  if (/BILLBOARD/i.test(entry.sourceKey)) return 418;
+  if (entry.setting.type === "banner")
+    return /NAVFEATURED/i.test(entry.sourceKey) ? 658 : 562;
+  if (/NAVNEW|PRE-ORDERS/i.test(entry.sourceKey)) return 562;
+  return 428;
+}
+
+function v1VisualSectionView(entry) {
+  const section = entry.setting;
+  const viewHeight = v1VisualHeight(entry);
+  const key = "v2:" + entry.key;
+  const x = 172;
+  const width = 1576;
+  const children = [component(key, "section-title", "SIMPLE-TEXT",
+    x, 22, 2, width, 52,
+    { text: section.title, isFocusable: false, isButton: false,
+      fontSize: "SizeLarge" })];
+  if (section.type === "hero" || section.type === "banner") {
+    const featured = entry.featured;
+    const artBox = { x: 850, y: 76, width: 898,
+      height: viewHeight - 132 };
+    const art = v2ArtworkSource(featured, section.artworkMode,
+      artBox.width, artBox.height, false);
+    const image = v1VisualContain(art, artBox.x, artBox.y,
+      artBox.width, artBox.height, false);
+    children.push(component(key, "campaign-art", "IMAGE",
+      image.x, image.y, 1, image.width, image.height,
+      { imageUrl: imageUrl(art.url), altText: featured.name,
+        isFocusable: false }));
+    const headlineY = viewHeight <= 418 ? 92 : 124;
+    children.push(component(key, "campaign-headline", "SIMPLE-TEXT",
+      x, headlineY, 2, 632, 76,
+      { text: section.headline || featured.name,
+        isFocusable: false, isButton: false, fontSize: "SizeLarge" }));
+    const summary = section.summary || featured.description || featured.name;
+    const summaryY = headlineY + 94;
+    const summaryHeight = Math.min(100, viewHeight - summaryY - 112);
+    children.push(component(key, "campaign-summary", "SIMPLE-TEXT",
+      x, summaryY, 2, 632, summaryHeight,
+      { text: bodyForSlot(summary, 632, summaryHeight),
+        isFocusable: false, isButton: false, fontSize: "SizeXSmall" }));
+    children.push(v2Button(key, "campaign-action", "View package",
+      x, viewHeight - 92, 300,
+      `EMS_VIEW:${detailViewId(featured.id)}`));
+    children.push(v2Button(key, "campaign-browse", "Browse packages",
+      x + 316, viewHeight - 92, 300,
+      `EMS_CATEGORY:${entry.categoryId}`));
+  } else {
+    const columns = 4;
+    const rows = section.type === "grid" ? 2 : 1;
+    const gap = 16;
+    const cardWidth = Math.floor((width - gap * (columns - 1)) / columns);
+    const moodGrid = /BYMOODGENRE/i.test(entry.sourceKey);
+    const imageHeight = moodGrid ? 320 :
+      section.type === "grid" ? 190 : viewHeight > 428 ? 320 : 240;
+    const pitch = moodGrid ? 430 : 306;
+    entry.items.slice(0, columns * rows).forEach((product, index) => {
+      const cardX = x + (index % columns) * (cardWidth + gap);
+      const cardY = 92 + Math.floor(index / columns) * pitch;
+      const target = `EMS_VIEW:${detailViewId(product.id)}`;
+      const art = v1VisualCardArt(product, section.artworkMode,
+        cardWidth, imageHeight);
+      const image = v1VisualContain(art, cardX, cardY,
+        cardWidth, imageHeight, true);
+      const artwork = component(key, `card-${index}`, "IMAGE",
+        image.x, image.y, 1, image.width, image.height,
+        { imageUrl: imageUrl(art.url), altText: product.name,
+          isFocusable: true, link: target });
+      artwork.telemetryData.interactLink = target;
+      children.push(artwork);
+      children.push(component(key, `card-caption-${index}`, "SIMPLE-TEXT",
+        cardX, cardY + imageHeight + 8, 2, cardWidth, 42,
+        { text: bodyForSlot(product.name, cardWidth, 42),
+          isFocusable: false, isButton: false, fontSize: "SizeXSmall" }));
+    });
+    if (section.type === "grid")
+      children.push(v2Button(key, "browse-all", "Browse packages",
+        x, viewHeight - 90, 346,
+        `EMS_CATEGORY:${entry.categoryId}`));
+  }
+  if (children.length > 44 || children.some(child =>
+    !integer(child.offsetX) || !integer(child.offsetY) ||
+    child.offsetX < 172 || child.offsetY < 0 ||
+    child.width < 1 || child.height < 1 ||
+    child.offsetX + child.width > 1748 ||
+    child.offsetY + child.height > viewHeight))
+    throw new TypeError("native Store v1 visual section exceeds its geometry");
+  return { id: entry.viewId, type: "STORE_STANDARD_VIEW", entityType: "VIEW",
+    blueprintId: syntheticUuid(key, "v2-blueprint"),
+    attributes: { width: 1920, height: viewHeight,
+      offsetX: 0, offsetY: 0, offsetZ: 0,
+      reportingName: "KFC " + section.title,
+      fixedExperience: false, fixedVC: false },
+    extendedAttributes: { pixelDensity: 2 }, children,
+    hasExperiment: false, telemetryData: { emsViewId: entry.viewId },
+    criteriaGroups: { text: "" } };
+}
+
 function v2SectionView(entry) {
+  if (entry.visualV1Fallback) return v1VisualSectionView(entry);
   const section = entry.setting;
   const width = ({ full: 1576, half: 772, third: 500 })[section.layout.width];
   const viewHeight = ({ compact: 640, standard: 820, tall: 1080 })[
@@ -2483,10 +2986,14 @@ function v2SectionView(entry) {
     const imageX = x + Math.floor(width * 0.48);
     const imageWidth = width - (imageX - x);
     const imageHeight = viewHeight - 204;
+    const artwork = v2ArtworkSource(featured, section.artworkMode,
+      imageWidth, imageHeight, false);
+    const image = entry.visualV1Fallback ?
+      v1VisualContain(artwork, imageX, 122, imageWidth, imageHeight, false) :
+      { x: imageX, y: 122, width: imageWidth, height: imageHeight };
     children.push(component(key, "campaign-art", "IMAGE",
-      imageX, 122, 1, imageWidth, imageHeight,
-      { imageUrl: v2Artwork(featured, section.artworkMode,
-          imageWidth, imageHeight, false),
+      image.x, image.y, 1, image.width, image.height,
+      { imageUrl: imageUrl(artwork.url),
         altText: featured.name, isFocusable: false }));
     children.push(component(key, "campaign-headline", "SIMPLE-TEXT",
       x, 154, 2, imageX - x - 18, 100,
@@ -2518,17 +3025,23 @@ function v2SectionView(entry) {
       ({ compact: 1, standard: 2, tall: 3 })[section.layout.height];
     const gap = 16;
     const cardWidth = Math.floor((width - gap * (columns - 1)) / columns);
-    const imageHeight = Math.min(190, Math.floor(cardWidth * 0.7));
+    const imageHeight = entry.visualV1Fallback && rows === 1 ?
+      Math.min(260, cardWidth) :
+      Math.min(190, Math.floor(cardWidth * 0.7));
     const pitch = imageHeight + 70;
     const visible = entry.items.slice(0, columns * rows);
     visible.forEach((product, index) => {
       const cardX = x + (index % columns) * (cardWidth + gap);
       const cardY = 184 + Math.floor(index / columns) * pitch;
       const target = `EMS_VIEW:${detailViewId(product.id)}`;
+      const art = v2ArtworkSource(product, section.artworkMode,
+        cardWidth, imageHeight, true);
+      const image = entry.visualV1Fallback ?
+        v1VisualContain(art, cardX, cardY, cardWidth, imageHeight, true) :
+        { x: cardX, y: cardY, width: cardWidth, height: imageHeight };
       const artwork = component(key, `card-${index}`, "IMAGE",
-        cardX, cardY, 1, cardWidth, imageHeight,
-        { imageUrl: v2Artwork(product, section.artworkMode,
-            cardWidth, imageHeight, true),
+        image.x, image.y, 1, image.width, image.height,
+        { imageUrl: imageUrl(art.url),
           altText: product.name, isFocusable: true, link: target });
       artwork.telemetryData.interactLink = target;
       children.push(artwork);
@@ -2740,8 +3253,8 @@ function installDraft(storeSafe) {
   const detailViews = buildDetailViews(storeSafe);
   installed = { storeSafe, plan: null, detailViews, detailContent: {},
     categoryViews: [], active: false,
-    pending: null, mode: ENABLE_SYNTHETIC_V2_SCENE &&
-      storeSafe?.nativeStoreLayoutV2 ?
+    pending: null, mode: syntheticV2SceneEnabled() &&
+      (storeSafe?.nativeStoreLayoutV2 || storeSafe?.nativeStoreLayout) ?
       "draft_v2" : "draft" };
   lastError = "";
   return true;
@@ -2840,12 +3353,15 @@ function prepareLocalExperience() {
 
 function buildDraftOverlay(experience, storeSafe, preferV2) {
   let v2FallbackReason = storeSafe?.nativeStoreLayoutV2 &&
-      !ENABLE_SYNTHETIC_V2_SCENE ?
+      !syntheticV2SceneEnabled() ?
     "synthetic v2 Store geometry is not console verified" : "";
-  if (ENABLE_SYNTHETIC_V2_SCENE && preferV2 &&
-      storeSafe?.nativeStoreLayoutV2) {
+  if (syntheticV2SceneEnabled() && preferV2 &&
+      (storeSafe?.nativeStoreLayoutV2 || storeSafe?.nativeStoreLayout)) {
     try {
-      const plan = buildV2Plan(storeSafe);
+      const v2StoreSafe = storeSafe.nativeStoreLayoutV2 ? storeSafe :
+        { ...storeSafe, nativeStoreLayoutV2: deriveV2VisualLayoutFromV1(
+          storeSafe.nativeStoreLayout, productsFromStoreSafe(storeSafe)) };
+      const plan = buildV2Plan(v2StoreSafe);
       const detailViews = buildDetailViews(storeSafe, {}, plan.browseCategoryId);
       const categoryViews = buildCategoryLandingViews(plan.categoryResponses);
       const cache = overlayV2Experience(experience, plan, detailViews, storeSafe);
@@ -2910,7 +3426,8 @@ function prepareLiveReplacement(storeSafe) {
       !installed.stockExperience) return null;
   const stockExperience = installed.stockExperience;
   const draft = buildDraftOverlay(stockExperience, storeSafe,
-    !!storeSafe?.nativeStoreLayoutV2);
+    installed.mode === "draft_v2" ||
+      !!(storeSafe?.nativeStoreLayoutV2 || storeSafe?.nativeStoreLayout));
   const candidate = { storeSafe, plan: draft.plan,
     detailViews: draft.detailViews, detailContent: {},
     categoryViews: draft.categoryViews, stockExperience,
@@ -3279,6 +3796,26 @@ function refreshAccountViewsInExperience(experience) {
   return { ...experience, views };
 }
 
+// Queue progress can change every few seconds during a transfer. Only Cart
+// reads the public queue snapshot; rebuilding every product detail here makes
+// ordinary Store navigation compete with an unrelated download.
+function refreshQueueViewInExperience(experience) {
+  if (!installed?.active || !experience ||
+      experience.id !== installed.experienceId ||
+      !Array.isArray(experience.views)) return null;
+  const cartId = utilityViewIds().cart;
+  const cart = syntheticView(experience.id, cartId);
+  if (!cart || cart.id !== cartId || cart.type !== "STORE_STANDARD_VIEW")
+    return null;
+  let count = 0;
+  const views = experience.views.map(view => {
+    if (view?.id !== cartId) return view;
+    ++count;
+    return cart;
+  });
+  return count === 1 ? { ...experience, views } : null;
+}
+
 // Rebuild the active install's views and Cart. A progress tick must not
 // regenerate every game detail or disturb the Store's tab/shelf layout.
 function refreshInstallViewsInExperience(experience, productId) {
@@ -3455,6 +3992,7 @@ function uninstall() {
   installed = null;
   lastError = "";
   pendingLiveReplacement = null;
+  transferRateSamples = { productId: "", total: 0, points: [] };
 }
 
 const api = {
@@ -3467,7 +4005,8 @@ const api = {
   signOutActionViewId, confirmationViewId,
   buildDetailViews, buildCategoryResponses,
   buildCategoryLandingViews,
-  buildDraftPlan, validateV2Layout, buildV2Plan, overlayV2Experience,
+  buildDraftPlan, validateV2Layout, deriveV2VisualLayoutFromV1,
+  buildV2Plan, overlayV2Experience,
   utilityViewIds, buildUtilityViews,
   rewriteSyntheticProductAction,
   overlayFullExperience, productsFromStoreSafe,
@@ -3476,6 +4015,7 @@ const api = {
   install, installDraft, installDraftFromAdapter,
   overlayExperience: overlayInstalledExperience, prepareLocalExperience, categoryPage, isSyntheticCategory,
   syntheticView, refreshAccountViewsInExperience,
+  refreshQueueViewInExperience,
   refreshInstallViewsInExperience,
   categoryDefaultView, loginCategoryDetailView,
   loginActionCategoryDetailView, accountFormViewForDetail,
@@ -3484,6 +4024,7 @@ const api = {
   status, uninstall,
   confirmNavigationInExperience, confirmViewsInExperience, hasCommittedUtilityViews
 };
+api.__kfcFullOverlayRuntimeV1 = true;
 if (typeof module !== "undefined" && module.exports) module.exports = api;
 if (root) root.KfcFullOverlay = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

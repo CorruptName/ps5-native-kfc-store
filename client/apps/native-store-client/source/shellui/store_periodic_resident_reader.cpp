@@ -10,7 +10,11 @@ std::size_t StorePeriodicResidentReader::index(StorePeriodicReadKind kind) {
 }
 
 StorePeriodicResidentReader::StorePeriodicResidentReader(StoreResidentIo &io)
-    : io_(io), thread_([this] { run(); }) {}
+    : io_(io) {
+  // A ShellUI core on 10.20 faulted in the libc++ std::thread trampoline's
+  // pthread_setspecific before run() began. Use the native pthread entry here.
+  started_ = pthread_create(&thread_, nullptr, &thread_entry, this) == 0;
+}
 
 StorePeriodicResidentReader::~StorePeriodicResidentReader() {
   {
@@ -20,12 +24,17 @@ StorePeriodicResidentReader::~StorePeriodicResidentReader() {
     completed_.clear();
   }
   changed_.notify_one();
-  if (thread_.joinable()) thread_.join();
+  if (started_) (void)pthread_join(thread_, nullptr);
+}
+
+void *StorePeriodicResidentReader::thread_entry(void *self) noexcept {
+  static_cast<StorePeriodicResidentReader *>(self)->run();
+  return nullptr;
 }
 
 bool StorePeriodicResidentReader::request(StorePeriodicReadKind kind) {
   const auto slot = index(kind);
-  if (slot >= kinds) return false;
+  if (!started_ || slot >= kinds) return false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stop_ || outstanding_[slot]) return false;
@@ -87,6 +96,7 @@ void StorePeriodicResidentReader::run() {
       result.status = fetch_store_resident_status(io_);
       break;
     }
+    result.completed_at = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
     if (!stop_ && request.generation == generation_)
       completed_.push_back(std::move(result));

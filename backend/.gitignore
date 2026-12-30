@@ -11,3 +11,9 @@ node_modules/
 /scripts/smoke-setup.js
 *.log
 *.pkg
+# Private console Store bundle captures
+**/KfcStoreRnpsProbe/
+*.hbc
+*.rambundle
+NPXS40047-*.js
+*.ps.bundle

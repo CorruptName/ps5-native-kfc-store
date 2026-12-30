@@ -81,6 +81,7 @@ typedef struct kfc_install_attempt {
     char url[KFC_URL_MAX + 1];
     char name[KFC_NAME_MAX + 1];
     char expected_content_id[48];
+    char attempt_id[33];
     enum kfc_title_presence before_install;
     pkg_metadata_t metadata;
     pkg_info_t info;
@@ -114,6 +115,7 @@ int kfc_install_query_status(kfc_install_lifecycle_t *lifecycle,
 int kfc_install_submit(kfc_install_lifecycle_t *lifecycle,
                        const char *url, const char *name,
                        const char *expected_content_id,
+                       const char *attempt_id,
                        enum kfc_title_presence before_install,
                        kfc_install_by_package_fn install_by_package,
                        kfc_get_install_status_fn get_status,

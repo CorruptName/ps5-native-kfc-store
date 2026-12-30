@@ -3,11 +3,12 @@
 #include "store_resident_client.hpp"
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
-#include <thread>
+#include <pthread.h>
 #include <vector>
 
 namespace homebrew_tab {
@@ -26,6 +27,10 @@ enum class StorePeriodicReadKind : unsigned {
 
 struct StorePeriodicReadResult {
   StorePeriodicReadKind kind = StorePeriodicReadKind::account;
+  // Monotonic time at which the helper read completed, before it waited in
+  // the worker-to-ShellUI queue. Queue admission must not refresh its age at
+  // delivery time.
+  std::chrono::steady_clock::time_point completed_at{};
   StoreResidentAccount account;
   StoreResidentReply projection;
   StoreResidentQueue queue;
@@ -56,6 +61,7 @@ private:
   };
   static constexpr std::size_t kinds = 5;
   static std::size_t index(StorePeriodicReadKind kind);
+  static void *thread_entry(void *self) noexcept;
   void run();
 
   StoreResidentIo &io_;
@@ -66,7 +72,8 @@ private:
   std::array<bool, kinds> outstanding_{};
   std::uint64_t generation_ = 1;
   bool stop_ = false;
-  std::thread thread_;
+  pthread_t thread_{};
+  bool started_ = false;
 };
 
 } // namespace homebrew_tab

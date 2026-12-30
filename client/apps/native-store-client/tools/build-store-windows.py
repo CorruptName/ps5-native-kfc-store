@@ -169,11 +169,14 @@ options = {
     'HOMEBREW_TAB_STORE_RESIDENT_HELPER_DIGEST_HEADER': digest,
     'HOMEBREW_TAB_ENABLE_STORE_NATIVE_LOGIN_ACTION': 'OFF',
 }
-for name in ('SESSION_PROBE', 'VISUAL_PROBE', 'RESIDENT_VISUAL', 'VISUAL_ONLY_BGS',
-             'FULL_VISUAL', 'INSTALL_EXPERIMENT', 'DIRECT_INSTALL_LIVE', 'NATIVE_SCENE_PROBE',
-             'NATIVE_LAYOUT_V2_TRANSPORT', 'NATIVE_LOGIN', 'NATIVE_SEARCH_MAILBOX',
-             'SEARCH_BACK', 'TARGET_RETRY'):
-    options['HOMEBREW_TAB_ENABLE_STORE_' + name] = 'ON'
+# Follow the canonical public profile as upstream adds runtime-family options.
+profile = (project / 'tools/build-store-public.sh').read_text()
+feature_options = dict(re.findall(
+    r'-D(HOMEBREW_TAB_ENABLE_STORE_[A-Z0-9_]+)=(ON|OFF)\b', profile))
+if not feature_options or feature_options.get(
+        'HOMEBREW_TAB_ENABLE_STORE_FULL_VISUAL') != 'ON':
+    raise SystemExit('Cannot read the public Store feature profile')
+options.update(feature_options)
 run(cmake, '--fresh', '-S', project, '-B', out, '-G', 'Ninja',
     *(f'-D{k}={v.as_posix() if isinstance(v, Path) else v}' for k, v in options.items()))
 commands = json.loads((out / 'compile_commands.json').read_text())

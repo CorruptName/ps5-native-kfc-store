@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { performance } = require("node:perf_hooks");
 const { Writable } = require("node:stream");
 const { pipeline, finished } = require("node:stream/promises");
 const { verifyInside } = require("./catalog");
@@ -54,14 +55,65 @@ function accountFinishedResponse(row) {
     row.phase = "submitted";
 }
 
+// The persisted byte ranges count each delivered byte once, including resumed
+// requests. Measure their change in memory so a server restart never displays
+// an old transfer rate as a live one.
+function createTransferRateTracker(now = () => Date.now()) {
+  const windows = new Map();
+  return {
+    record(id, before, after) {
+      const stamp = now();
+      let window = windows.get(id);
+      if (!window || stamp - window.lastByteAt >= 5000 || after < before) {
+        window = { at: stamp, bytes: before, lastByteAt: stamp,
+          speedBytesPerSecond: 0 };
+        windows.set(id, window);
+      }
+      if (after > before) window.lastByteAt = stamp;
+      const elapsed = stamp - window.at;
+      if (elapsed >= 1000) {
+        const added = Math.max(0, after - window.bytes);
+        window.speedBytesPerSecond = Math.max(0,
+          Math.round(added / elapsed * 1000));
+        window.at = stamp;
+        window.bytes = after;
+      }
+    },
+    get(id) {
+      const window = windows.get(id);
+      return window && now() - window.lastByteAt < 5000 ?
+        window.speedBytesPerSecond : 0;
+    },
+    clear(id) { windows.delete(id); },
+  };
+}
+
+// Carry fractional milliseconds between chunks. Rounding each 64 KiB chunk
+// up to one millisecond would cap a 1000 Mb/s account near 65 MB/s.
+function createTransferPacer(now = () => performance.now(),
+    sleep = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+  const reservedUntil = new Map();
+  return async function pace(ownerId, speedLimitMbps, bytes) {
+    const bytesPerSecond = speedLimitMbps * 1_000_000 / 8;
+    const stamp = now();
+    const start = Math.max(stamp, reservedUntil.get(ownerId) || stamp);
+    reservedUntil.set(ownerId, start + bytes / bytesPerSecond * 1000);
+    const wait = start - stamp;
+    // Sub-millisecond debt remains in reservedUntil until enough accrues for
+    // a timer. Round the wait down; the residual remains on the next deadline.
+    if (wait >= 1) await sleep(Math.floor(wait));
+  };
+}
+
 function createInstalls(state, catalog, config) {
   const keyFile = path.join(config.dataDirectory, "ticket-key.bin");
   if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(32),
     { flag: "wx", mode: 0o600 });
   const key = fs.readFileSync(keyFile);
   if (key.length !== 32) throw new Error("Invalid ticket signing key");
-  const paceUntil = new Map();
+  const pace = createTransferPacer();
   const active = new Map();
+  const rates = createTransferRateTracker();
   function sign(payload) {
     const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
     return `${encoded}.${crypto.createHmac("sha256", key).update(encoded).digest("base64url")}`;
@@ -84,7 +136,8 @@ function createInstalls(state, catalog, config) {
       platform: row.platform, mode: "http-ticket", phase: row.phase,
       status: row.phase === "downloading" ? "transferring" : row.phase,
       bytes: row.bytes, total: row.total,
-      speedBytesPerSecond: 0,
+      speedBytesPerSecond: row.phase === "downloading" && !row.stalled ?
+        rates.get(row.id) : 0,
       progress: row.total ? Math.min(100, Math.floor(row.bytes * 100 / row.total)) : 0,
       stalled: !!row.stalled, canCancel: row.phase === "queued" || row.phase === "downloading",
       error: row.error || "" };
@@ -124,6 +177,11 @@ function createInstalls(state, catalog, config) {
       row.ownerId === owner.consoleId).sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 100).map(view);
   }
+  function listAll() {
+    return Object.values(state.read().jobs)
+      .sort((a, b) => b.createdAt - a.createdAt).slice(0, 100)
+      .map(row => ({ ...view(row), consoleId: row.ownerId }));
+  }
   function cancel(id, owner) {
     const row = state.read().jobs[id];
     if (!row || row.ownerId !== owner.consoleId) return null;
@@ -135,20 +193,15 @@ function createInstalls(state, catalog, config) {
       return view(data.jobs[id]);
     });
     for (const response of active.get(id) || []) response.destroy();
+    rates.clear(id);
     return result;
-  }
-  async function pace(owner, bytes) {
-    const rate = owner.speedLimitMbps * 1_000_000 / 8;
-    const now = Date.now();
-    const start = Math.max(now, paceUntil.get(owner.consoleId) || now);
-    const until = start + Math.ceil(bytes / rate * 1000);
-    paceUntil.set(owner.consoleId, until);
-    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now));
   }
   function record(id, offset, size) {
     const row = state.read().jobs[id];
     if (!row || row.phase === "canceled") bad("Download canceled", 409);
+    const before = row.bytes;
     accountDeliveredBytes(row, offset, size);
+    rates.record(id, before, row.bytes);
     row.stalled = false;
     row.error = "";
     if (Date.now() - (row.lastSavedAt || 0) >= 1000) {
@@ -216,7 +269,7 @@ function createInstalls(state, catalog, config) {
       if (!current || !current.approved || current.revoked ||
           !current.permissions.includes("package.download"))
         return callback(Object.assign(new Error("Download access revoked"), { status: 403 }));
-      pace(current, chunk.length).then(() => {
+      pace(current.consoleId, current.speedLimitMbps, chunk.length).then(() => {
         if (res.destroyed) return callback(new Error("Client disconnected"));
         res.write(chunk, writeError => {
           if (writeError || res.destroyed)
@@ -278,11 +331,16 @@ function createInstalls(state, catalog, config) {
       res.off("close", disconnected);
       state.save();
       active.get(jobId)?.delete(res);
-      if (!active.get(jobId)?.size) active.delete(jobId);
+      if (!active.get(jobId)?.size) {
+        active.delete(jobId);
+        if (currentRow()?.phase !== "downloading" || currentRow()?.stalled)
+          rates.clear(jobId);
+      }
     }
   }
-  return { start, job, list, cancel, serve };
+  return { start, job, list, listAll, cancel, serve };
 }
 
 module.exports = { createInstalls, parseRange, mergeRange,
-  accountDeliveredBytes, accountFinishedResponse };
+  accountDeliveredBytes, accountFinishedResponse, createTransferRateTracker,
+  createTransferPacer };

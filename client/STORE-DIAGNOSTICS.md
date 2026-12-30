@@ -2,7 +2,8 @@
 
 This opt-in profile records loader state and JavaScript exceptions when the
 catalog is ready and the layout script installs, but the Store remains blank.
-The diagnostic ELF has been built on Windows and tested on firmware 13.60.
+The earlier diagnostic ELF was built on Windows and tested on firmware 13.60.
+The version merged with the current upstream runtime still needs console testing.
 See [13.60 validation](FIRMWARE-13.60.md) for the tested behavior and limits.
 The layout and artwork fixes also run with diagnostics disabled.
 
@@ -72,8 +73,7 @@ messages reach the hook. The native worker writes the file, not the log hook.
 Events include immediate and 1/5/15-second samples, BGS decoration and load
 stages, cache-shape mismatch, overlay activation, and caught exceptions.
 The logger retains its original console function so Store startup replacing
-`console.log` cannot silently disable later samples. Native syslog also records
-whether the post-bundle sample evaluation succeeded. BGS call events include
+`console.log` cannot silently disable later samples. BGS call events include
 the first argument's type and, for a short identifier, its experience name;
 all other argument contents are omitted. Observation does not widen the
 adapter's accepted experience or change delegation.
@@ -99,7 +99,7 @@ These tests validate diagnostic behavior and artwork regression handling.
 For the full JavaScript regression suite, run:
 
 ```powershell
-node --test client/apps/store-rnps-js-hook/*.test.js backend/test/*.test.js
+node --test client/apps/store-rnps-js-hook/*.test.js client/apps/store-rnps-js-hook/tests/*.test.js backend/test/*.test.js backend/scripts/*.test.js
 ```
 
 Install the dependencies in `client/apps/kfc-store-ems` first. Omit

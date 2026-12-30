@@ -9,14 +9,23 @@
 #include <onion/proc_query.h>
 #include <ps5/kernel.h>
 
+#include "../shellui/store_firmware_route.hpp"
+
+#if (defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY) || \
+    ((defined(HBT_STORE_GENERIC_NATIVE_CANDIDATE) && HBT_STORE_GENERIC_NATIVE_CANDIDATE) && \
+     (defined(HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT) && HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT))
+#include "store_rnps_capture.hpp"
+#endif
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+#include "store_diagnostic_preflight.hpp"
+#endif
+
 extern "C" {
 #include "injector.h"
-#include <notify.h>
 }
 
 #include <cerrno>
 #include <cstdint>
-#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -42,20 +51,9 @@ constexpr uintptr_t kMaxShellElfBytes = 64u * 1024u * 1024u;
 constexpr const char *kStateDir = "/system_tmp/HomebrewTab";
 constexpr const char *kRuntimeDir = "/data/HomebrewTabRuntime";
 constexpr const char *kLoadedPid = "/data/HomebrewTabRuntime/loaded.pid";
-constexpr const char *kServerSetupPid =
-    "/data/HomebrewTabRuntime/server-setup.pid";
-constexpr const char *kServerControlDir = "/data/KfcStoreControl";
-constexpr const char *kServerChangeBootMarker =
-    "/system_tmp/HomebrewTab/server-change-pending";
-constexpr const char *kStagedServerOrigin =
-    "/data/kfcstore/server-origin.next";
 constexpr const char *kAttemptPid = "/system_tmp/HomebrewTab/attempt.pid";
 constexpr const char *kInjectLock = "/system_tmp/HomebrewTab/inject.lock";
 constexpr const char *kDisabledFlag = "/data/HomebrewTab/disabled";
-
-void console_status(const char *message) {
-  notify_send("KFC Store: %s", message);
-}
 
 bool marker_matches(const char *path, pid_t pid, uint64_t generation) {
   int fd = open(path, O_RDONLY | O_NOFOLLOW);
@@ -104,64 +102,6 @@ bool write_attempt_marker(pid_t pid, uint64_t generation) {
   return true;
 }
 
-bool mark_server_change_boot() {
-  const int marker = open(kServerChangeBootMarker,
-      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-  if (marker >= 0) return close(marker) == 0;
-  if (errno != EEXIST) return false;
-  struct stat existing{};
-  return lstat(kServerChangeBootMarker, &existing) == 0 &&
-      S_ISREG(existing.st_mode) && existing.st_uid == 0 &&
-      existing.st_nlink == 1 && (existing.st_mode & 022) == 0;
-}
-
-bool request_server_setup(pid_t pid, uint64_t generation) {
-  // Only the elevated launcher may write the control mailbox. ShellUI can
-  // read it but an ordinary process cannot forge, replace, or delete it.
-  if (geteuid() != 0 ||
-      (mkdir(kServerControlDir, 0755) != 0 && errno != EEXIST)) return false;
-  const int dir_fd = open(kServerControlDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-  if (dir_fd < 0) return false;
-  struct stat directory{};
-  bool okay = fstat(dir_fd, &directory) == 0 && S_ISDIR(directory.st_mode) &&
-      directory.st_uid == 0 && (directory.st_mode & 022) == 0;
-  unsigned long long sequence = 0;
-  if (okay) {
-    const int previous = openat(dir_fd, "server-setup.request", O_RDONLY | O_NOFOLLOW);
-    if (previous >= 0) {
-      struct stat info{};
-      char prior[96]{};
-      if (fstat(previous, &info) != 0 || !S_ISREG(info.st_mode) ||
-          info.st_nlink != 1 || info.st_uid != 0 || (info.st_mode & 022) != 0 ||
-          info.st_size <= 0 || info.st_size >= static_cast<off_t>(sizeof(prior)) ||
-          read(previous, prior, sizeof(prior) - 1) != info.st_size ||
-          std::sscanf(prior, "%*lld %*llu %llu", &sequence) != 1)
-        okay = false;
-      (void)close(previous);
-    } else if (errno != ENOENT) okay = false;
-  }
-  if (!okay || sequence == ~0ull) { (void)close(dir_fd); return false; }
-  // This marker is wiped by reboot and prevents an active helper session from
-  // changing origin on the same boot.
-  if (!mark_server_change_boot()) { (void)close(dir_fd); return false; }
-  char temporary[] = "/data/KfcStoreControl/server-setup.request.XXXXXX";
-  const int fd = mkstemp(temporary);
-  if (fd < 0) { (void)close(dir_fd); return false; }
-  char text[96];
-  const int length = std::snprintf(text, sizeof(text), "%ld %llu %llu\n",
-      static_cast<long>(pid), static_cast<unsigned long long>(generation),
-      sequence + 1);
-  okay = length > 0 && length < static_cast<int>(sizeof(text)) &&
-      write(fd, text, static_cast<size_t>(length)) == length &&
-      fchmod(fd, 0644) == 0 && fsync(fd) == 0;
-  okay = close(fd) == 0 && okay;
-  if (okay) okay = renameat(dir_fd, temporary, dir_fd, "server-setup.request") == 0 &&
-                    fsync(dir_fd) == 0;
-  if (!okay) (void)unlink(temporary);
-  (void)close(dir_fd);
-  return okay;
-}
-
 bool same_shell(pid_t pid, uint64_t generation) {
   if (pid <= 1 || onion_find_pid("SceShellUI") != pid ||
       !onion_proc_is_alive(pid))
@@ -188,10 +128,10 @@ bool wait_for_shellui_libraries(pid_t pid, uint64_t generation) {
   return false;
 }
 
-bool observe_stable_shellui(pid_t pid, uint64_t generation, int samples) {
+bool observe_stable_shellui(pid_t pid, uint64_t generation) {
   // A stable process and loaded runtime avoid racing normal ShellUI startup.
   // The module itself checks its Mono targets and rejects foreign hooks.
-  for (int attempt = 0; attempt < samples; ++attempt) {
+  for (int attempt = 0; attempt < 40; ++attempt) {
     if (!same_shell(pid, generation) ||
         get_module_handle(pid, "libmonosgen-2.0.sprx") <= 0)
       return false;
@@ -199,28 +139,6 @@ bool observe_stable_shellui(pid_t pid, uint64_t generation, int samples) {
   }
   return same_shell(pid, generation) &&
          get_module_handle(pid, "libmonosgen-2.0.sprx") > 0;
-}
-
-bool shellui_already_mature(pid_t pid, uint64_t generation) {
-  // The generation encodes the kernel's process start seconds in its high
-  // half. An already-running ShellUI has passed the startup window the ten
-  // second observation protects. Fall back to that observation if the clock
-  // or generation is unusual, and check both identity and Mono again before
-  // injection below.
-  const std::time_t now = std::time(nullptr);
-  const uint64_t started = generation >> 32;
-  if (now <= 0 || started == 0 ||
-      static_cast<uint64_t>(now) < started)
-    return false;
-  const uint64_t age = static_cast<uint64_t>(now) - started;
-  if (age < 30 || age > 24u * 60u * 60u)
-    return false;
-  const bool ready = same_shell(pid, generation) &&
-                     get_module_handle(pid, "libmonosgen-2.0.sprx") > 0;
-  if (ready)
-    LOG_INFO("SceShellUI already stable for %llu seconds",
-             static_cast<unsigned long long>(age));
-  return ready;
 }
 
 bool prepare_runtime_dir() {
@@ -316,35 +234,92 @@ int main() {
   struct stat disabled{};
   if (lstat(kDisabledFlag, &disabled) == 0) {
     LOG_INFO("HomebrewTab disabled by %s", kDisabledFlag);
-    console_status("Disabled by /data/HomebrewTab/disabled.");
     return 0;
   }
   if (errno != ENOENT) {
     LOG_ERROR("Could not inspect the HomebrewTab disable flag");
-    console_status("Cannot check the disable flag.");
     return 1;
   }
 
-  console_status("Checking ShellUI and firmware...");
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+  homebrew_tab::StoreDiagnosticPreflight diagnostic_preflight{};
+  diagnostic_preflight.run_id = homebrew_tab::new_store_diagnostic_run_id();
+  diagnostic_preflight.launcher_pid = getpid();
+  const auto write_diagnostic_preflight = [&] {
+    if (!homebrew_tab::write_store_diagnostic_preflight(
+            diagnostic_preflight))
+      LOG_WARN("Store diagnostic launcher preflight report unavailable");
+  };
+  write_diagnostic_preflight();
+  LOG_INFO("Store diagnostic run id=%llu", static_cast<unsigned long long>(
+      diagnostic_preflight.run_id));
+#endif
 
   OrbisKernelSwVersion live_version{};
   if (sceKernelGetProsperoSystemSwVersion(&live_version) != 0) {
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+    diagnostic_preflight.status =
+        homebrew_tab::StoreDiagnosticPreflightStatus::firmware_unavailable;
+    write_diagnostic_preflight();
+#endif
     LOG_ERROR("Could not read the live system firmware version");
-    console_status("Cannot read the firmware version.");
     return 1;
   }
   const uint32_t live_fw = live_version.version;
   const uint32_t sdk_fw = kernel_get_fw_version();
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+  diagnostic_preflight.live_firmware_raw = live_fw;
+  diagnostic_preflight.sdk_firmware_raw = sdk_fw;
+  diagnostic_preflight.kernel_data_present = KERNEL_ADDRESS_DATA_BASE != 0;
+  diagnostic_preflight.kernel_allproc_present = KERNEL_ADDRESS_ALLPROC != 0;
+#endif
   if ((sdk_fw & 0xffff0000u) == 0 || KERNEL_ADDRESS_DATA_BASE == 0 ||
       KERNEL_ADDRESS_ALLPROC == 0 ||
       (live_fw & 0xffff0000u) != (sdk_fw & 0xffff0000u)) {
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+    diagnostic_preflight.status =
+        homebrew_tab::StoreDiagnosticPreflightStatus::profile_refused;
+    write_diagnostic_preflight();
+#endif
     LOG_ERROR("Unsupported or inconsistent firmware: live=%#x sdk=%#x "
               "kernel_data=%#lx allproc=%#lx", live_fw, sdk_fw,
               static_cast<unsigned long>(KERNEL_ADDRESS_DATA_BASE),
               static_cast<unsigned long>(KERNEL_ADDRESS_ALLPROC));
-    console_status("Firmware profile unsupported. Hook not loaded.");
     return 1;
   }
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+  diagnostic_preflight.status =
+      homebrew_tab::StoreDiagnosticPreflightStatus::profile_accepted;
+  write_diagnostic_preflight();
+#endif
+#if (!defined(HBT_STORE_DIAGNOSTIC_ONLY) || !HBT_STORE_DIAGNOSTIC_ONLY) && \
+    ((defined(HBT_STORE_TEN20_VISUAL_SMOKE) && HBT_STORE_TEN20_VISUAL_SMOKE) || \
+     (defined(HBT_STORE_TEN20_DYNAMIC_SCENE) && HBT_STORE_TEN20_DYNAMIC_SCENE))
+  // Other scene experiments are pinned to 10.20. An explicitly selected
+  // native trial admits only its requested firmware family; ShellUI still
+  // checks the live Store relationships before applying any visual adapter.
+#if defined(HBT_STORE_1360_NATIVE_CANDIDATE) && HBT_STORE_1360_NATIVE_CANDIDATE
+  constexpr bool candidate_1360 = true;
+#else
+  constexpr bool candidate_1360 = false;
+#endif
+#if defined(HBT_STORE_GENERIC_NATIVE_CANDIDATE) && HBT_STORE_GENERIC_NATIVE_CANDIDATE
+  constexpr bool candidate_generic = true;
+#else
+  constexpr bool candidate_generic = false;
+#endif
+#if defined(HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE) && HBT_STORE_RUNTIME_FAMILY_VISUAL_CANDIDATE
+  constexpr bool candidate_runtime_family_visual = true;
+#else
+  constexpr bool candidate_runtime_family_visual = false;
+#endif
+  if (!homebrew_tab::allow_native_scene_launcher_firmware(
+          live_fw, candidate_1360, candidate_generic,
+          candidate_runtime_family_visual)) {
+    LOG_ERROR("Native Store scene refused firmware %#x", live_fw);
+    return 1;
+  }
+#endif
   LOG_INFO("Runtime firmware profile live=%#x sdk=%#x", live_fw, sdk_fw);
 
   const uintptr_t start =
@@ -356,69 +331,84 @@ int main() {
           const_cast<unsigned char *>(homebrew_tab_shell_elf_start),
           shell_size) != 0) {
     LOG_ERROR("Embedded HomebrewTabShell ELF is invalid");
-    console_status("Embedded Store hook is invalid.");
     return 1;
   }
 
   const pid_t shell_pid = onion_find_pid("SceShellUI");
   if (shell_pid <= 1) {
     LOG_ERROR("SceShellUI was not found");
-    console_status("ShellUI was not found.");
     return 1;
   }
   const uint64_t generation = onion_proc_generation(shell_pid);
   if (generation == 0) {
     LOG_ERROR("Could not identify the SceShellUI process generation");
-    console_status("Cannot identify this ShellUI session.");
     return 1;
   }
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+  diagnostic_preflight.shellui_pid = shell_pid;
+  diagnostic_preflight.shellui_generation = generation;
+  write_diagnostic_preflight();
+#endif
   const int lock_fd = lock_injection();
   if (lock_fd < 0) {
     LOG_ERROR("Another HomebrewTab injection is active or state lock failed");
-    console_status("Another load is active or the lock failed.");
     return 1;
   }
   if (!prepare_runtime_dir()) {
     LOG_ERROR("Shared HomebrewTabRuntime directory is unavailable or unsafe");
-    console_status("Runtime folder is unavailable.");
     close(lock_fd);
     return 1;
   }
+#if (defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY) || \
+    ((defined(HBT_STORE_GENERIC_NATIVE_CANDIDATE) && HBT_STORE_GENERIC_NATIVE_CANDIDATE) && \
+     (defined(HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT) && HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT))
+  const auto capture_installed_rnps = [&] {
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+    diagnostic_preflight.status =
+        homebrew_tab::StoreDiagnosticPreflightStatus::shell_ready;
+    write_diagnostic_preflight();
+#endif
+    // A verified existing marker permits a capture retry in this generation
+    // without loading a second ShellUI module.
+    const auto rnps = homebrew_tab::capture_installed_store_rnps(
+        shell_pid, generation);
+    LOG_INFO("Store RNPS diagnostic: report=%u copied=%u system=%u ota=%u stage=%u errno=%d",
+        rnps.report_written ? 1u : 0u, rnps.copied,
+        rnps.system_status, rnps.ota_status,
+        rnps.failure_stage, rnps.failure_errno);
+  };
+#endif
   if (marker_matches(kLoadedPid, shell_pid, generation)) {
     LOG_INFO("HomebrewTabShell is already loaded in pid=%d", shell_pid);
-    if (request_server_setup(shell_pid, generation))
-      console_status("Open the PS5 keyboard to change Store server; reboot after saving.");
-    else
-      console_status("Already loaded. Could not open server editor.");
-    close(lock_fd);
-    return 0;
-  }
-  if (marker_matches(kServerSetupPid, shell_pid, generation)) {
-    if (request_server_setup(shell_pid, generation))
-      console_status("Store server setup is open or will reopen on PS5.");
-    else
-      console_status("Could not reopen server setup.");
+#if (defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY) || \
+    ((defined(HBT_STORE_GENERIC_NATIVE_CANDIDATE) && HBT_STORE_GENERIC_NATIVE_CANDIDATE) && \
+     (defined(HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT) && HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT))
+    capture_installed_rnps();
+#endif
     close(lock_fd);
     return 0;
   }
   if (!wait_for_shellui_libraries(shell_pid, generation)) {
     LOG_ERROR("SceShellUI pid=%d did not reach the library readiness gate",
               shell_pid);
-    console_status("ShellUI libraries were not ready.");
     close(lock_fd);
     return 1;
   }
-  const bool mature_shell = shellui_already_mature(shell_pid, generation);
-  if (!observe_stable_shellui(shell_pid, generation,
-                              mature_shell ? 4 : 40)) {
-    LOG_ERROR("SceShellUI pid=%d failed the stability gate", shell_pid);
-    console_status("ShellUI changed during startup.");
+  if (!observe_stable_shellui(shell_pid, generation)) {
+    LOG_ERROR("SceShellUI pid=%d was not stable for 10 seconds", shell_pid);
     close(lock_fd);
     return 1;
   }
+#if (!defined(HBT_STORE_DIAGNOSTIC_ONLY) || !HBT_STORE_DIAGNOSTIC_ONLY) && \
+    (defined(HBT_STORE_GENERIC_NATIVE_CANDIDATE) && HBT_STORE_GENERIC_NATIVE_CANDIDATE) && \
+    (defined(HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT) && HBT_STORE_UNSUPPORTED_BUNDLE_EXPORT)
+  // Capture installed candidates before injection so a pre-ready ShellUI
+  // failure still leaves a one-run support artifact. These bytes are not
+  // asserted to be the active IJSBundle used by the Store.
+  capture_installed_rnps();
+#endif
   if (!same_shell(shell_pid, generation)) {
     LOG_ERROR("SceShellUI changed while waiting; injection skipped");
-    console_status("ShellUI restarted; load skipped.");
     close(lock_fd);
     return 1;
   }
@@ -426,41 +416,20 @@ int main() {
   // marker. Do not risk injecting a second copy into the same process.
   if (marker_matches(kAttemptPid, shell_pid, generation)) {
     LOG_ERROR("Previous injection is unconfirmed for this ShellUI generation");
-    console_status("Earlier load is unconfirmed. Reboot before retrying.");
     close(lock_fd);
     return 1;
   }
   if (!write_attempt_marker(shell_pid, generation)) {
     LOG_ERROR("Could not persist the injection attempt marker");
-    console_status("Cannot save load state; hook not loaded.");
-    close(lock_fd);
-    return 1;
-  }
-
-  struct stat staged_server{};
-  const bool staged_exists = lstat(kStagedServerOrigin, &staged_server) == 0;
-  const bool staged_missing = !staged_exists && errno == ENOENT;
-  if ((!staged_exists && !staged_missing) ||
-      (staged_missing && !mark_server_change_boot())) {
-    LOG_ERROR("Could not mark this boot before server setup");
-    console_status("Cannot protect server setup on this boot. Reboot and retry.");
     close(lock_fd);
     return 1;
   }
 
   LOG_INFO("Injecting HomebrewTabShell (%zu bytes) into SceShellUI pid=%d",
            shell_size, shell_pid);
-  console_status("Loading hook into ShellUI...");
-  // Keep OnionHEN's attach/stager checkpoints visible while the target is
-  // stopped. The normal INFO level is restored as soon as injection returns.
-  const onion_log_level previous_log_level = onion_log_get_level();
-  onion_log_set_level(ONION_LOG_DEBUG);
-  const bool injected = inject_elf(
-      shell_pid, const_cast<unsigned char *>(homebrew_tab_shell_elf_start));
-  onion_log_set_level(previous_log_level);
-  if (!injected) {
+  if (!inject_elf(shell_pid,
+                  const_cast<unsigned char *>(homebrew_tab_shell_elf_start))) {
     LOG_ERROR("HomebrewTabShell injection failed");
-    console_status("Hook injection failed. Reboot before retrying.");
     close(lock_fd);
     return 1;
   }
@@ -470,26 +439,20 @@ int main() {
   for (int attempt = 0; attempt < 40; ++attempt) {
     if (!same_shell(shell_pid, generation)) {
       LOG_ERROR("SceShellUI restarted before HomebrewTabShell became ready");
-      console_status("ShellUI restarted before the hook was ready.");
       close(lock_fd);
       return 1;
     }
     if (marker_matches(kLoadedPid, shell_pid, generation)) {
       LOG_INFO("HomebrewTabShell ready in SceShellUI pid=%d", shell_pid);
-      console_status("Hook armed. Waiting for catalog and Store.");
-      close(lock_fd);
-      return 0;
-    }
-    if (marker_matches(kServerSetupPid, shell_pid, generation)) {
-      LOG_INFO("HomebrewTabShell waiting for first-run server address");
-      console_status("Enter Store server IP:port on the PS5 keyboard.");
+#if defined(HBT_STORE_DIAGNOSTIC_ONLY) && HBT_STORE_DIAGNOSTIC_ONLY
+      capture_installed_rnps();
+#endif
       close(lock_fd);
       return 0;
     }
     usleep(250000);
   }
   LOG_ERROR("HomebrewTabShell did not report ready within 10 seconds");
-  console_status("Hook did not confirm ready. Reboot before retrying.");
   close(lock_fd);
   return 1;
 }

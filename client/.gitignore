@@ -8,6 +8,13 @@
 **/__pycache__/
 **/test/
 **/tests/
+!/apps/native-store-client/tests/
+/apps/native-store-client/tests/*
+!/apps/native-store-client/tests/test_store_bundle_support_report.cpp
+!/apps/native-store-client/tests/test_bgs_generic_shape.js
+!/apps/native-store-client/tests/test_store_status_original_log.js
+!/apps/native-store-client/tests/test_kfchen_broker_client.cpp
+!/apps/native-store-client/tests/test_store_ui_update_probe.cpp
 *.pyc
 /releases/
 /apps/native-store-public/config.json
@@ -23,3 +30,9 @@
 *.dll
 *.exe
 *.log
+# Private captures from the optional Store bundle diagnostic
+**/KfcStoreRnpsProbe/
+*.hbc
+*.rambundle
+NPXS40047-*.js
+*.ps.bundle

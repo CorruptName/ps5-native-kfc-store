@@ -192,9 +192,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 const json = (body: unknown) => JSON.stringify(body);
+async function downloadCompatibilityReport(ps5Ip: string): Promise<{
+  archive: Blob; availability: string;
+}> {
+  const token = getToken();
+  const response = await fetch('/api/admin/compatibility-report', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: json({ ps5Ip }),
+  });
+  if (!response.ok) {
+    const detail: { error?: string } = await response.json().catch(() => ({}));
+    throw new ApiError(detail.error || `Report failed (${response.status})`, response.status);
+  }
+  return { archive: await response.blob(),
+    availability: response.headers.get('X-Native-Report-Status') || 'unknown' };
+}
 export const api = {
   adminLogin: (password: string) => request<{ token: string; expiresAt: string }>(
     '/api/admin/login', { method: 'POST', body: json({ password }) }),
+  downloadCompatibilityReport,
   setupStatus: () => request<SetupStatus>('/api/admin/setup/status'),
   nativeStoreLayout: () => request<NativeStoreLayoutResponse>('/api/admin/native-store/layout'),
   nativeStoreLayoutHistory: () => request<NativeStoreLayoutHistory>('/api/admin/native-store/layout/history'),
@@ -241,6 +261,7 @@ export const api = {
   updatePackage: (id: string, patch: Record<string, unknown>) =>
     request<unknown>(`/api/admin/packages/${encodeURIComponent(id)}`, { method: 'PATCH', body: json(patch) }),
   consoles: () => request<{ items: StoreConsole[] }>('/api/admin/consoles'),
+  installs: () => request<{ items: AdminInstall[] }>('/api/admin/installs'),
   updateConsole: (id: string, patch: Record<string, unknown>) =>
     request<{ console: StoreConsole }>(`/api/admin/consoles/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: json(patch) }),
@@ -309,6 +330,19 @@ export interface StoreConsole {
   effectivePermissions: string[];
   createdAt: string;
   lastSeenAt?: string | null;
+}
+export interface AdminInstall {
+  id: string;
+  consoleId: string;
+  name: string;
+  platform: string;
+  phase: 'queued' | 'downloading' | 'submitted' | 'failed' | 'canceled';
+  bytes: number;
+  total: number;
+  progress: number;
+  speedBytesPerSecond: number;
+  stalled: boolean;
+  error: string;
 }
 export interface StoreGroup {
   id: string;

@@ -216,8 +216,7 @@ int scePadClose(int);
 #endif
 
 StoreNativePadCrossEvidence::StoreNativePadCrossEvidence() {
-#if defined(HBT_STORE_PS5_PAD_EDGE) && HBT_STORE_PS5_PAD_EDGE && \
-    (!defined(HBT_STORE_DIAG_SKIP_PAD) || !HBT_STORE_DIAG_SKIP_PAD)
+#if defined(HBT_STORE_PS5_PAD_EDGE) && HBT_STORE_PS5_PAD_EDGE
   started_ = pthread_create(&thread_, nullptr, &thread_entry, this) == 0;
 #endif
 }
@@ -560,22 +559,86 @@ bool StoreNativeInstallCorroborator::corroborate_queued_intent(
     last_result_code_.store(8, std::memory_order_release); // consent/scene
     return false;
   }
-  // The catalog may change while the system keyboard is open. Require the
-  // same authenticated product and title immediately before KFCQI dispatch;
-  // a changed title must never inherit an earlier user's consent.
+  // Physical Cross needs no intervening consent dialog. The first private
+  // projection already proved the exact title; check the same native user
+  // and scene again, then let queued KFCQI dispatch revalidate that title
+  // against a fresh projection. A second synchronous helper request here
+  // only delays the on-screen queue receipt during an active download.
+  if (physical_) {
+    const int user = physical_->matched_user_id();
+    const bool accepted = user >= 0 &&
+        physical_->matched_user_still_current() &&
+        foreground_.is_current_store();
+    last_result_code_.store(accepted ? 1u : 9u,
+        std::memory_order_release);
+    if (accepted) {
+      verified_user = user;
+      verified_title = std::move(title);
+      write_store_install_phase(5);
+    }
+    return accepted;
+  }
+  // A keyboard/dialog can span a catalog edit. Keep the second private
+  // projection and reject a changed title before the queued receipt.
   const StoreResidentReply latest = fetch_store_authenticated_projection(io_);
   std::string latest_title;
   const bool accepted =
       title_from_projection(latest, synthetic_product_id, latest_title) &&
-      latest_title == title && foreground_.is_current_store() &&
-      (!physical_ || physical_->matched_user_still_current());
+      latest_title == title && foreground_.is_current_store();
   last_result_code_.store(accepted ? 1u : 9u,
       std::memory_order_release); // accepted or changed catalog/scene
   if (accepted) {
-    verified_user = physical_ ? physical_->matched_user_id() : -1;
-    if (physical_ && verified_user < 0) return false;
     verified_title = std::move(title);
     write_store_install_phase(5); // second projection/user/scene matched
+  }
+  return accepted;
+}
+
+bool StoreNativeInstallCorroborator::corroborate_cached_queued_intent(
+    std::string_view synthetic_product_id, std::uint64_t epoch,
+    std::uint64_t sequence,
+    std::chrono::steady_clock::time_point observed_at,
+    std::string_view cached_title, int &verified_user) {
+  verified_user = -1;
+  // Keyboard consent must show the exact freshly fetched title. Only the
+  // physical-Cross path may use an authenticated title retained at bridge arm.
+  if (!physical_)
+    return StorePressNativeCorroborator::corroborate_cached_queued_intent(
+        synthetic_product_id, epoch, sequence, observed_at, cached_title,
+        verified_user);
+  if (!valid_title(cached_title) || pending_.test_and_set()) {
+    last_result_code_.store(2, std::memory_order_release);
+    return false;
+  }
+  PendingGuard pending{pending_};
+  const auto now = std::chrono::steady_clock::now();
+  if (!epoch || !sequence || observed_at > now ||
+      now - observed_at > max_press_age) {
+    last_result_code_.store(3, std::memory_order_release);
+    return false;
+  }
+  if (!foreground_.is_current_store()) {
+    last_result_code_.store(4, std::memory_order_release);
+    return false;
+  }
+  write_store_install_phase(2);
+  const auto cross = physical_->consume_recent_cross(observed_at);
+  if (cross != StoreCrossPressResult::matched) {
+    last_result_code_.store(
+        cross == StoreCrossPressResult::unavailable ? 5u : 6u,
+        std::memory_order_release);
+    return false;
+  }
+  write_store_install_phase(3);
+  const int user = physical_->matched_user_id();
+  const bool accepted = user >= 0 &&
+      physical_->matched_user_still_current() &&
+      foreground_.is_current_store();
+  last_result_code_.store(accepted ? 1u : 9u,
+                          std::memory_order_release);
+  if (accepted) {
+    verified_user = user;
+    write_store_install_phase(5);
   }
   return accepted;
 }
@@ -583,17 +646,33 @@ bool StoreNativeInstallCorroborator::corroborate_queued_intent(
 bool StoreNativeInstallCorroborator::revalidate_queued_intent(
     std::string_view synthetic_product_id, std::string_view title,
     int user_id) {
-  if (!valid_title(title) || !foreground_.is_current_store()) return false;
+  return revalidate_queued_intent_state(synthetic_product_id, title,
+      user_id) == StoreQueuedRevalidation::valid;
+}
+
+StoreQueuedRevalidation
+StoreNativeInstallCorroborator::revalidate_queued_intent_state(
+    std::string_view synthetic_product_id, std::string_view title,
+    int user_id) {
+  if (!valid_title(title) || !foreground_.is_current_store())
+    return StoreQueuedRevalidation::definitive_mismatch;
   if (physical_ && (user_id < 0 ||
       physical_->matched_user_id() != user_id ||
-      !physical_->matched_user_still_current())) return false;
+      !physical_->matched_user_still_current()))
+    return StoreQueuedRevalidation::definitive_mismatch;
   const StoreResidentReply projection = fetch_store_authenticated_projection(io_);
+  if (projection.result == StoreResidentResult::unavailable ||
+      projection.result == StoreResidentResult::io_error ||
+      projection.result == StoreResidentResult::service_error)
+    return StoreQueuedRevalidation::transient_unavailable;
   std::string current_title;
-  return title_from_projection(projection, synthetic_product_id,
+  const bool valid = title_from_projection(projection, synthetic_product_id,
       current_title) && current_title == title &&
       foreground_.is_current_store() &&
       (!physical_ || (physical_->matched_user_id() == user_id &&
                      physical_->matched_user_still_current()));
+  return valid ? StoreQueuedRevalidation::valid :
+                 StoreQueuedRevalidation::definitive_mismatch;
 }
 
 bool StoreNativeInstallCorroborator::recheck_current_store() {

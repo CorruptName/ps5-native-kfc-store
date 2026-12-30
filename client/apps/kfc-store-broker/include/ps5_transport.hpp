@@ -46,7 +46,8 @@ public:
     bool ensure_ready() override;
     HelperReply submit(std::string_view ticket_url,
                        std::string_view content_name,
-                       std::string_view content_id) override;
+                       std::string_view content_id,
+                       std::string_view attempt_id) override;
     HelperStatus status() override;
     TitlePresence probe_title(std::string_view title_id,
                               std::string_view platform) override;

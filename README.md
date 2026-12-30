@@ -17,8 +17,8 @@ backend setup scanned 46 packages in 30 games without a manual catalog. The
 matching release ELF accepted the backend address through the PS5 keyboard
 without a separate OnionHEN load. Store artwork, configured tabs, Search, and
 navigation worked, and a 1.03 GB PS5 base game reached Installed. Two queued
-base game installs had completed on an earlier public build. Other firmware
-versions remain unverified except for the 13.60 testing described below.
+base game installs had completed on an earlier public build. The compatibility
+work and newer development runtime have separate validation described below.
 
 On a PS5 Pro running **13.60**, the compatibility fixes restored populated
 tabs and artwork after scrolling/navigation. A native low-space rejection
@@ -28,13 +28,22 @@ checked for that run, and **14.00 remains unverified**. See the
 [13.60 validation notes](client/FIRMWARE-13.60.md), including the distinction
 between the console-tested diagnostic build and the cleaned release code.
 
+The newer **shared runtime family development ELF** was tested on PS5
+firmwares **10.20, 13.20, and 14.42**. The same ELF showed the configured
+layout, Search, Cart and Back, and game details on one console running each
+firmware. A download was observed on 14.42; the exact ELF did not receive a
+new Install and queue test on all three. See the
+[firmware validation matrix](client/FIRMWARE_COMPATIBILITY.md) for the precise
+evidence and limits. The latest published release remains the v0.2.0 preview
+until a matching new ELF and backend package are published.
+
 In one timed firmware 13.20 run with ShellUI already settled, the fast-start
 client reached **Hook armed** about 2.3 seconds after ELF execution began and
 **Catalog ready** about 6.7 seconds after it began. A newly started ShellUI
-keeps a longer safety wait before injection. **Store layout script applied**
-appears after the original Store runs a fresh script, so its timing also
-depends on when you open the Store. These measurements are from one console,
-not a startup-time guarantee.
+keeps a longer safety wait before injection. **Store script received catalog**
+appears after the original Store runs a fresh script, so its timing depends on
+when you open the Store. It confirms script setup, not visible rendering.
+These measurements are from one console, not a startup-time guarantee.
 
 [YouTube demo](https://www.youtube.com/watch?v=fvehGI8kflM)
 
@@ -88,9 +97,9 @@ not a startup-time guarantee.
    PlayStation Store closed. Load the matching **`NativeStore.elf`**. The PS5
    keyboard asks for the backend IP and port shown by setup. Enter it once;
    the ELF saves it for later boots. Wait for **Catalog ready** before opening
-   the original PlayStation Store. **Store layout script applied** confirms
-   that its layout loaded. A separate OnionHEN load was not needed in the
-   tested firmware 13.20 setup.
+   the original PlayStation Store. **Store script received catalog** confirms
+   script setup; check the Store itself for the tabs, shelves, and artwork.
+   A separate OnionHEN load was not needed in the tested firmware 13.20 setup.
 
 ![First-run backend setup page with empty example fields](backend/docs/screenshots/first-run-setup.png)
 
@@ -108,7 +117,7 @@ configuration, console access, and administrator controls. The
 1. In **Administration → Overview**, check that the package folder is readable,
    the PS5 server address responds, and the package count is greater than zero.
 2. On the PS5, wait for **Hook armed** and **Catalog ready**, then open the
-   original PlayStation Store. **Store layout script applied** should appear.
+   original PlayStation Store. **Store script received catalog** should appear.
 3. Check that covers and shelves load, Browse lists your games, Search opens
    the keyboard, and the controller moves between cards normally.
 4. To verify downloads and installation, choose one small, compatible game
@@ -119,6 +128,10 @@ If the package count is zero, check the selected folders and the scan status
 in Overview. If the console stays on the ordinary blank Store, close Store
 completely and reopen it after **Catalog ready**. The [client guide](client/README.md#ps5-notifications)
 explains each notification.
+
+For an unsupported Store bundle, the separate
+[optional diagnostic](client/apps/store-rnps-probe/README.md) can capture a
+private bundle sample without changing the Store.
 
 ## Source, license, and credits
 

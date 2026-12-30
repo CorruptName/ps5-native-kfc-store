@@ -19,7 +19,9 @@ const allowlist = [".gitignore", "README.md", "NOTICE.md", "LICENSE",
   "admin-app/index.html", "admin-app/src", "docs/screenshots", "scripts/check-release.js",
   "scripts/build-release.js",
   "scripts/ensure-portable-node.ps1"];
-const forbiddenExtensions = new Set([".pkg", ".elf", ".self", ".sprx", ".pfs"]);
+const forbiddenExtensions = new Set([".pkg", ".elf", ".self", ".sprx", ".pfs",
+  ".hbc", ".rambundle", ".bundle"]);
+const capturedStoreName = /^NPXS40047-(?:system|ota)\.(?:hbc|rambundle|js)$/i;
 
 execFileSync(process.execPath, [path.join(__dirname, "check-release.js")],
   { cwd: root, stdio: "inherit" });
@@ -36,7 +38,8 @@ function collect(relative) {
     for (const name of fs.readdirSync(full).sort()) collect(path.join(relative, name));
     return;
   }
-  if (!stat.isFile() || forbiddenExtensions.has(path.extname(relative).toLowerCase()))
+  if (!stat.isFile() || forbiddenExtensions.has(path.extname(relative).toLowerCase()) ||
+      capturedStoreName.test(path.basename(relative)))
     throw new Error(`Invalid release file: ${relative}`);
   files.push({ relative: relative.replaceAll("\\", "/"), data: fs.readFileSync(full) });
 }

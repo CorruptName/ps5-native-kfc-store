@@ -68,7 +68,15 @@ __attribute__((used)) char launch_slot[] = KFC_HANDOFF_NONCE_SLOT;
 
 Ps5HttpClient http;
 Ps5JsonCodec json;
-#if defined(KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT) && KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT
+#if defined(KFC_NATIVE_STORE_LAYOUT_DIRECT_V2_TRANSPORT) && KFC_NATIVE_STORE_LAYOUT_DIRECT_V2_TRANSPORT && \
+    (!defined(KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT) || !KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT)
+#error "Direct V2 transport requires the V2 Store-safe parser"
+#endif
+#if defined(KFC_NATIVE_STORE_LAYOUT_DIRECT_V2_TRANSPORT) && KFC_NATIVE_STORE_LAYOUT_DIRECT_V2_TRANSPORT
+// Explicit opt-in for the published flexible V2 graph (header 3). The
+// paired transport falls back to the existing V1 response if unavailable.
+HttpBackend backend(http, json, 3);
+#elif defined(KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT) && KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT
 HttpBackend backend(http, json, 2);
 #else
 HttpBackend backend(http, json);
@@ -664,6 +672,15 @@ bool reply_json(int fd, std::string_view body) {
 bool guest_projection(std::string &safe) {
     if (configured_origin.empty()) return false;
     const std::string url = configured_origin + "/api/store/preview";
+#if defined(KFC_NATIVE_STORE_LAYOUT_DIRECT_V2_TRANSPORT) && KFC_NATIVE_STORE_LAYOUT_DIRECT_V2_TRANSPORT
+    const HttpReply direct_v2 = http.store_preview_request(url, 3,
+                                                            max_projection);
+    if (direct_v2.reached && direct_v2.status == 200 &&
+        resident::guest_preview_safe(direct_v2.body, safe, true) &&
+        safe.find("\"nativeStoreLayoutV2\"") != std::string::npos)
+        return true;
+    safe.clear();
+#endif
 #if defined(KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT) && KFC_NATIVE_STORE_LAYOUT_V2_TRANSPORT
     const HttpReply v2 = http.store_preview_request(url, 2, max_projection);
     if (v2.reached && v2.status == 200 &&
@@ -704,16 +721,15 @@ void status_reply(int fd) {
         status.helper.downloaded_bytes : status.backend.bytes;
     const std::uint64_t total = status.helper.total_bytes > 0 ?
         status.helper.total_bytes : status.backend.total;
-    char prefix[320];
+    char prefix[288];
     const int count = std::snprintf(prefix, sizeof(prefix),
         "{\"ready\":%s,\"installEnabled\":%s,\"state\":\"%s\","
         "\"downloadedBytes\":%llu,\"totalBytes\":%llu,"
-        "\"productId\":\"%s\",\"reinstallableProductIds\":[",
+        "\"activeStoreProductId\":\"%s\",\"reinstallableProductIds\":[",
         active ? "true" : "false", active && install_enabled ? "true" : "false",
         state_name(status.state), static_cast<unsigned long long>(bytes),
         static_cast<unsigned long long>(total),
-        resident::valid_synthetic_product_id(status.store_product_id) ?
-            status.store_product_id.c_str() : "");
+        status.active_store_product_id.c_str());
     if (count <= 0 || static_cast<std::size_t>(count) >= sizeof(prefix)) return;
     std::string body(prefix, static_cast<std::size_t>(count));
     const auto available = active && install_enabled ?
@@ -815,6 +831,13 @@ void install_request(int fd) {
         receive_all(fd, proof, sizeof(proof)) &&
         action.consume(install_action_key, std::string_view(id, sizeof(id)),
                        proof);
+    char attempt_id[33]{};
+    static constexpr char hex[] = "0123456789abcdef";
+    if (authorized) for (unsigned i = 0; i < 16; ++i) {
+        const std::uint8_t byte = challenge_reply[4 + i];
+        attempt_id[2 * i] = hex[byte >> 4];
+        attempt_id[2 * i + 1] = hex[byte & 15];
+    }
     kfc_handoff_scrub(proof, sizeof(proof));
     kfc_handoff_scrub(challenge_reply, sizeof(challenge_reply));
     if (!authorized) {
@@ -825,12 +848,14 @@ void install_request(int fd) {
     // request. Only the synthetic product ID arrived over this socket.
     std::string safe;
     if (!broker.refresh_store_projection(safe)) {
+        kfc_handoff_scrub(attempt_id, sizeof(attempt_id));
         if (!broker.session_bound()) clear_session();
         (void)reply_json(fd, R"({"state":"catalog_unavailable"})");
         return;
     }
     const InstallResult result = broker.install_product(
-        std::string_view(id, sizeof(id)));
+        std::string_view(id, sizeof(id)), attempt_id);
+    kfc_handoff_scrub(attempt_id, sizeof(attempt_id));
     if (!broker.session_bound()) clear_session();
     char body[96];
     const int count = result.state == State::installer_rejected ?

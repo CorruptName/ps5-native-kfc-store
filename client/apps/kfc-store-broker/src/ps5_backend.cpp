@@ -413,7 +413,8 @@ HttpReply Ps5HttpClient::store_projection_request(
     std::string_view url, std::string_view bearer,
     unsigned layout_version, std::size_t max_body) {
     if (!url.ends_with("/api/store/projection") ||
-        (layout_version != 1 && layout_version != 2)) return {};
+        (layout_version != 1 && layout_version != 2 &&
+         layout_version != 3)) return {};
     return request_with_native_layout("GET", url, bearer, {}, max_body,
                                       layout_version);
 }
@@ -421,7 +422,8 @@ HttpReply Ps5HttpClient::store_projection_request(
 HttpReply Ps5HttpClient::store_preview_request(
     std::string_view url, unsigned layout_version, std::size_t max_body) {
     if (!url.ends_with("/api/store/preview") ||
-        (layout_version != 1 && layout_version != 2)) return {};
+        (layout_version != 1 && layout_version != 2 &&
+         layout_version != 3)) return {};
     return request_with_native_layout("GET", url, {}, {}, max_body,
                                       layout_version);
 }
@@ -466,7 +468,7 @@ HttpReply Ps5HttpClient::request_with_native_layout(
         (url.ends_with("/api/store/projection") ||
          url.ends_with("/api/store/preview"))) rc = sceHttpAddRequestHeader(
         h.request, "X-KFC-Native-Layout",
-        layout_version == 2 ? "2" : "1", 0);
+        layout_version == 3 ? "3" : layout_version == 2 ? "2" : "1", 0);
     if (rc >= 0 && method == "POST") rc = sceHttpAddRequestHeader(
         h.request, "Content-Type", "application/json", 0);
     if (rc >= 0) rc = sceHttpAddRequestHeader(

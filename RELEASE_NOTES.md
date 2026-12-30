@@ -1,5 +1,16 @@
 # v0.2.0 preview
 
+## Development status after v0.2.0
+
+One shared runtime family ELF has now been checked on **10.20, 13.20, and
+14.42**. On one console per firmware, the configured Store layout, Search,
+Cart/Back, and game details worked with the same binary. An active download
+was observed on 14.42. Install and queue were not retested end to end with
+that exact ELF on all three firmwares. The older 13.60 test did not render the
+KFC layout, and 12.70 remains unverified. See
+[firmware compatibility](client/FIRMWARE_COMPATIBILITY.md) for the validation
+matrix. These development results do not change the v0.2.0 release assets.
+
 This release adds first-time setup for the self-hosted backend and a PS5
 keyboard prompt for the backend address. The release includes a Windows ZIP,
 a Linux-friendly tar.gz archive, the separate `NativeStore.elf`, and matching

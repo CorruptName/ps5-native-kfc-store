@@ -25,13 +25,13 @@ been retested on hardware by this contributor.
   socket a 240-second wait and keep normal status waits short. A definitive
   rejection now reaches the existing Retry path instead of becoming uncertain.
 - **Install feedback:** stay on the game page and show Added to Downloads
-  after native acceptance. PS5 Downloads owns progress and completion feedback;
-  percentage changes no longer replace the whole Store page. Show native error
-  codes, with a storage explanation for `0x80B21104`.
-- **Foreground startup:** bounded retries cover transient scene-sampler
-  initialization failures. Unknown/occupied targets are not overwritten. The
-  tested boot armed on its first attempt, so recovery from a transient failure
-  itself remains hardware-unverified.
+  after native acceptance. Show native error codes, with a storage explanation
+  for `0x80B21104`. The upstream merge retains its rate-aware progress text and
+  confirmation views, without restoring automatic navigation after acceptance.
+- **Foreground startup:** the original PR added bounded retries for transient
+  scene-sampler initialization failures. Upstream has since replaced that
+  sampler with its shared runtime and broker-aware lifecycle; the merge keeps
+  the current upstream lifecycle rather than reintroducing the old sampler.
 
 The final diagnostic payload reported a confirmed space rejection, Retry
 enabled, no pending submission, and no queue freeze. After changing the PS5
@@ -44,6 +44,30 @@ The PR removes exploratory function capture, hydration scans, callback tracing,
 and progress-text probes. Tile repair is enabled in normal builds rather than
 depending on the diagnostic logger. The cleaned implementation is covered by
 release-mode regression tests but has not yet been loaded on the console.
+
+## Upstream conflict resolution
+
+Merged upstream `c7e6df8` into this branch. The upstream shared firmware runtime,
+KFCHen broker integration, queue behavior and download-rate support are retained.
+The resident status reader accepts both the earlier optional `productId` field
+and upstream's `activeStoreProductId`, while preserving the native failure code.
+The Windows builder now reads the feature switches from the canonical public
+build script so the two profiles cannot silently drift.
+
+The obsolete startup-trace and skip-pad build switches are no longer exposed.
+Opt-in bounded Store diagnostics remain available through
+`HOMEBREW_TAB_STORE_DIAGNOSTICS` (or `--diagnostics` in the Windows builder).
+
+Merge validation:
+
+- JavaScript/backend regression suites: 126 passed, one skipped.
+- Resident status compatibility, install-reply and diagnostic-log host tests passed.
+- Normal and diagnostic Windows ELF builds and public artifact checks passed.
+- Three legacy upstream assertions in `test_bgs_generic_shape.js` and
+  `test_store_status_original_log.js` fail identically on unmodified upstream
+  `c7e6df8`; they are not new merge regressions.
+- The merged runtime has not been retested on a physical console. The hardware
+  results above describe the earlier 13.60 payload, not this merged revision.
 
 ## Reproduce
 

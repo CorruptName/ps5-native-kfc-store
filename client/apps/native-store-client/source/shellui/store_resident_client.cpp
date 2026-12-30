@@ -507,6 +507,9 @@ StoreResidentStatus fetch_store_resident_status(StoreResidentIo &io) {
       cJSON_GetObjectItemCaseSensitive(root.get(), "productId") : nullptr;
   const cJSON *native_result = root ?
       cJSON_GetObjectItemCaseSensitive(root.get(), "nativeResult") : nullptr;
+  const cJSON *active_product = root ?
+      cJSON_GetObjectItemCaseSensitive(root.get(), "activeStoreProductId") :
+      nullptr;
   const cJSON *reinstallable = root ?
       cJSON_GetObjectItemCaseSensitive(root.get(), "reinstallableProductIds") :
       nullptr;
@@ -518,15 +521,24 @@ StoreResidentStatus fetch_store_resident_status(StoreResidentIo &io) {
       !cJSON_IsString(state) || !state->valuestring ||
       !status_state(state->valuestring) ||
       !status_bytes(downloaded) || !status_bytes(total) ||
-      downloaded->valuedouble > total->valuedouble || fields != (native_result ? 8 : 7) ||
+      downloaded->valuedouble > total->valuedouble ||
+      fields != (6u + (product ? 1u : 0u) + (native_result ? 1u : 0u) +
+                 (active_product ? 1u : 0u)) ||
       (native_result && (!cJSON_IsNumber(native_result) ||
        native_result->valuedouble < -2147483648.0 ||
        native_result->valuedouble > 2147483647.0 ||
        native_result->valuedouble != native_result->valueint ||
        std::string_view(state->valuestring) != "failed")) ||
-      !cJSON_IsString(product) || !product->valuestring ||
-      (product->valuestring[0] &&
-       !synthetic_product_id(product->valuestring)) ||
+      (product && (!cJSON_IsString(product) || !product->valuestring ||
+       (product->valuestring[0] && !synthetic_product_id(product->valuestring)))) ||
+      (active_product && (!cJSON_IsString(active_product) ||
+          !active_product->valuestring ||
+          (active_product->valuestring[0] &&
+           (!synthetic_product_id(active_product->valuestring) ||
+            (std::strcmp(state->valuestring, "accepted") != 0 &&
+             std::strcmp(state->valuestring, "completed") != 0 &&
+             std::strcmp(state->valuestring, "failed") != 0 &&
+             std::strcmp(state->valuestring, "canceled") != 0))))) ||
       !cJSON_IsArray(reinstallable) ||
       cJSON_GetArraySize(reinstallable) > 32) {
     status.result = StoreResidentResult::unsafe_projection;
@@ -545,7 +557,8 @@ StoreResidentStatus fetch_store_resident_status(StoreResidentIo &io) {
   status.ready = cJSON_IsTrue(ready);
   status.install_enabled = cJSON_IsTrue(install);
   status.state = state->valuestring;
-  status.product_id = product->valuestring;
+  if (active_product)
+    status.active_store_product_id = active_product->valuestring;
   status.downloaded_bytes =
       static_cast<std::uint64_t>(downloaded->valuedouble);
   status.total_bytes = static_cast<std::uint64_t>(total->valuedouble);

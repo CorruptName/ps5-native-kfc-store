@@ -25,8 +25,9 @@ enum class StoreInstallUiState : unsigned {
 // Native-only presentation and reconciliation for a single Store press.
 // KFCQS is read on the worker; only fixed state names and a synthetic Store
 // product ID may enter JavaScript. A backend HTTP transfer is never accepted
-// as native completion. An uncertain KFCQI result stays pending until an
-// exact-product accepted native status precedes a matching terminal status.
+// as native completion. An uncertain KFCQI result remains pending until the
+// broker proves the exact active synthetic product through native status;
+// a bare terminal state never resolves an uncertain request.
 class StoreInstallStatusModel final {
 public:
   void activated(const StoreInstallBridge &bridge,
@@ -60,6 +61,7 @@ public:
   StoreInstallUiState state() const { return state_; }
   bool idle_baseline_seen() const { return baseline_idle_seen_; }
   bool native_terminal_proven() const { return native_terminal_proven_; }
+  bool reconciled_from_status() const { return reconciled_from_status_; }
   bool retryable_rejection() const { return retryable_rejection_; }
   int native_result() const { return native_result_; }
   std::string_view broker_state() const { return broker_state_; }
@@ -76,6 +78,7 @@ private:
   std::uint64_t downloaded_bytes_ = 0;
   std::uint64_t total_bytes_ = 0;
   bool native_acknowledged_ = false;
+  bool reconciled_from_status_ = false;
   bool native_terminal_proven_ = false;
   bool observer_ready_ = false;
   bool baseline_idle_seen_ = false;

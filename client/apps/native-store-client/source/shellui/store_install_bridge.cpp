@@ -61,6 +61,52 @@ std::string_view string_item(const cJSON *object, const char *key) {
       std::string_view(item->valuestring) : std::string_view{};
 }
 
+bool valid_cached_title(std::string_view title) {
+  return !title.empty() && title.size() <= 160 &&
+      title.find_first_of("\r\n\t") == std::string_view::npos;
+}
+
+// Called only after parse_native_projection has proved a bounded, complete,
+// unique ordered ID list. A malformed or missing name is a per-product cache
+// miss, never an authority to substitute a title from the public Store feed.
+std::vector<std::string> authenticated_titles_from_projection(
+    const StoreResidentReply &reply, const std::vector<std::string> &ids) {
+  std::vector<std::string> titles(ids.size());
+  onion_cjson::Root root(reply.projection);
+  if (!root) return titles;
+  const cJSON *pages = cJSON_GetObjectItemCaseSensitive(root.get(),
+                                                       "categoryPages");
+  for (const cJSON *page = pages ? pages->child : nullptr; page;
+       page = page->next) {
+    unsigned offset = 0;
+    if (!number(cJSON_GetObjectItemCaseSensitive(page, "offset"),
+                static_cast<unsigned>(ids.size()), offset)) return {};
+    const cJSON *products = cJSON_GetObjectItemCaseSensitive(page, "products");
+    for (const cJSON *product = products ? products->child : nullptr;
+         product; product = product->next, ++offset) {
+      if (offset >= ids.size() ||
+          string_item(product, "id") != ids[offset]) return {};
+      const auto name = string_item(product, "name");
+      if (valid_cached_title(name)) titles[offset] = name;
+    }
+  }
+  const cJSON *category = cJSON_GetObjectItemCaseSensitive(root.get(),
+                                                           "categoryResponse");
+  unsigned offset = 0;
+  if (!number(cJSON_GetObjectItemCaseSensitive(category, "offset"),
+              static_cast<unsigned>(ids.size()), offset)) return {};
+  const cJSON *products = cJSON_GetObjectItemCaseSensitive(category,
+                                                           "products");
+  for (const cJSON *product = products ? products->child : nullptr;
+       product; product = product->next, ++offset) {
+    if (offset >= ids.size() ||
+        string_item(product, "id") != ids[offset]) return {};
+    if (string_item(product, "name") != titles[offset])
+      titles[offset].clear();
+  }
+  return titles;
+}
+
 void append_hex8(std::string &out, std::uint32_t value) {
   static constexpr char hex[] = "0123456789abcdef";
   for (int shift = 28; shift >= 0; shift -= 4)
@@ -259,6 +305,8 @@ StoreBridgeArmResult StoreInstallBridge::arm(StoreResidentIo &io,
     return StoreBridgeArmResult::unsafe_projection;
   }
   product_ids_ = std::move(ids);
+  product_titles_ = authenticated_titles_from_projection(projection,
+      product_ids_);
   executor_name_ = executor_name;
   projection_at_ = std::chrono::steady_clock::now();
   last_press_sequence_ = 0;
@@ -294,6 +342,8 @@ StoreBridgeArmResult StoreInstallBridge::arm_from_native_device_key(
     return StoreBridgeArmResult::unsafe_projection;
   std::memcpy(action_key_.data(), action_key.data(), action_key_.size());
   product_ids_ = std::move(ids);
+  product_titles_ = authenticated_titles_from_projection(projection,
+      product_ids_);
   executor_name_ = executor_name;
   projection_at_ = std::chrono::steady_clock::now();
   last_press_sequence_ = 0;
@@ -394,13 +444,36 @@ bool StoreInstallBridge::admit_verified_press(const StoreInstallPress &press) {
 }
 
 bool StoreInstallBridge::refresh_authenticated_projection(
-    StoreResidentIo &io) {
+    StoreResidentIo &io, StoreResidentResult *result) {
+  if (result) *result = StoreResidentResult::unavailable;
   if (!armed_) return false;
   const StoreResidentReply projection = fetch_store_authenticated_projection(io);
+  if (result) *result = projection.result;
   std::vector<std::string> ids;
   if (!parse_native_projection(projection, ids)) return false;
   product_ids_ = std::move(ids);
+  product_titles_ = authenticated_titles_from_projection(projection,
+      product_ids_);
   projection_at_ = std::chrono::steady_clock::now();
+  return true;
+}
+
+bool StoreInstallBridge::authenticated_cached_title(
+    std::string_view product_id, std::uint64_t epoch,
+    std::string &title) const {
+  title.clear();
+  if (!armed_ || !epoch || epoch != epoch_ ||
+      product_titles_.size() != product_ids_.size()) return false;
+  const auto now = std::chrono::steady_clock::now();
+  if (projection_at_ == std::chrono::steady_clock::time_point{} ||
+      projection_at_ > now || now - projection_at_ > max_projection_age)
+    return false;
+  const auto found = std::find(product_ids_.begin(), product_ids_.end(),
+                               product_id);
+  if (found == product_ids_.end()) return false;
+  const auto index = static_cast<std::size_t>(found - product_ids_.begin());
+  if (!valid_cached_title(product_titles_[index])) return false;
+  title = product_titles_[index];
   return true;
 }
 
@@ -415,8 +488,9 @@ void StoreInstallBridge::forget_admitted(std::uint64_t sequence) {
 StoreInstallOutcome StoreInstallBridge::request_admitted_install(
     StoreResidentIo &io, const StoreVerifiedInstallIntent &intent,
     StorePressNativeCorroborator &native,
-    StoreInstallDiagnostic *diagnostic) {
+    StoreInstallDiagnostic *diagnostic, bool *retryable_preflight) {
   if (diagnostic) *diagnostic = {};
+  if (retryable_preflight) *retryable_preflight = false;
   if (!armed_ || pending_ || intent.bridge_epoch != epoch_ ||
       !valid_product(intent.product_id))
     return StoreInstallOutcome::unauthorized_action;
@@ -425,11 +499,26 @@ StoreInstallOutcome StoreInstallBridge::request_admitted_install(
         return item.sequence == intent.sequence &&
                item.product_id == intent.product_id;
       });
-  if (found == admitted_.end() ||
-      !native.revalidate_queued_intent(intent.product_id, intent.title,
-                                       intent.user_id) ||
-      !refresh_authenticated_projection(io) ||
-      std::find(product_ids_.begin(), product_ids_.end(),
+  if (found == admitted_.end())
+    return StoreInstallOutcome::unauthorized_action;
+  const auto revalidated = native.revalidate_queued_intent_state(
+      intent.product_id, intent.title, intent.user_id);
+  if (revalidated != StoreQueuedRevalidation::valid) {
+    if (retryable_preflight)
+      *retryable_preflight =
+          revalidated == StoreQueuedRevalidation::transient_unavailable;
+    return StoreInstallOutcome::unauthorized_action;
+  }
+  StoreResidentResult projection_result = StoreResidentResult::unavailable;
+  if (!refresh_authenticated_projection(io, &projection_result)) {
+    if (retryable_preflight)
+      *retryable_preflight =
+          projection_result == StoreResidentResult::unavailable ||
+          projection_result == StoreResidentResult::io_error ||
+          projection_result == StoreResidentResult::service_error;
+    return StoreInstallOutcome::unauthorized_action;
+  }
+  if (std::find(product_ids_.begin(), product_ids_.end(),
                 intent.product_id) == product_ids_.end())
     return StoreInstallOutcome::unauthorized_action;
   admitted_.erase(found); // a failed/uncertain submission is never retried
@@ -455,6 +544,7 @@ void StoreInstallBridge::disarm() {
   kfc_handoff_scrub(action_key_.data(), action_key_.size());
   executor_name_.clear();
   product_ids_.clear();
+  product_titles_.clear();
   projection_at_ = {};
   last_press_sequence_ = 0;
   pending_ = false;

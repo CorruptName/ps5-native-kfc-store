@@ -34,13 +34,14 @@ struct StoreResidentStatus {
   // Validated native broker state and bounded progress. No package ID, job
   // ID, URL, ticket, bearer, or helper content ID crosses this status path.
   std::string state;
-  // A synthetic Store product ID only. This identifies the helper's current
-  // job after a KFCQI reply is lost; it never exposes the package ID.
-  std::string product_id;
   std::uint64_t downloaded_bytes = 0;
   std::uint64_t total_bytes = 0;
   // Display-only error for the exact product's confirmed native failure.
   int native_result = 0;
+  // Optional public synthetic ID. Present only when the broker corroborates
+  // an active native transfer against its exact content ID.
+  std::string active_store_product_id;
+
   // Synthetic IDs only. A listed previously completed base package has a
   // fresh, authoritative absent-title observation from the native helper.
   std::vector<std::string> reinstallable_product_ids;

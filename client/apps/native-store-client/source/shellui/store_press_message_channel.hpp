@@ -14,6 +14,12 @@ namespace homebrew_tab {
 
 enum class StorePressMessageResult { unrelated, rejected, queued, observer_ready, diagnostic };
 
+enum class StoreQueuedRevalidation {
+  valid,
+  transient_unavailable,
+  definitive_mismatch,
+};
+
 struct StorePressDiagnosticSnapshot {
   std::uint64_t count = 0;
   unsigned last_reason = 0;
@@ -46,10 +52,27 @@ public:
       std::chrono::steady_clock::time_point, std::string &, int &) {
     return false;
   }
+  // Cache-hit path still consumes the exact physical Cross edge and checks
+  // the native foreground user/scene. The base implementation uses the
+  // existing fresh path, so only an explicit native implementation is fast.
+  virtual bool corroborate_cached_queued_intent(std::string_view id,
+      std::uint64_t epoch, std::uint64_t sequence,
+      std::chrono::steady_clock::time_point observed_at,
+      std::string_view cached_title, int &user_id) {
+    std::string fresh_title;
+    return corroborate_queued_intent(id, epoch, sequence, observed_at,
+        fresh_title, user_id) && fresh_title == cached_title;
+  }
   // A queued intent cannot be submitted after the title, user, or Store
   // foreground changes. This does not consume a second Cross edge.
   virtual bool revalidate_queued_intent(std::string_view,
       std::string_view, int) { return false; }
+  virtual StoreQueuedRevalidation revalidate_queued_intent_state(
+      std::string_view id, std::string_view title, int user_id) {
+    return revalidate_queued_intent(id, title, user_id) ?
+        StoreQueuedRevalidation::valid :
+        StoreQueuedRevalidation::definitive_mismatch;
+  }
 };
 
 // Fixed, short ConsoleLog handoff from the pinned #1457 Store renderer shim.
@@ -78,7 +101,8 @@ public:
   bool capture_pending_intent(StoreResidentIo &io, StoreInstallBridge &bridge,
       StorePressNativeCorroborator &native,
       StoreVerifiedInstallIntent &intent,
-      std::uint64_t *handled_sequence = nullptr);
+      std::uint64_t *handled_sequence = nullptr,
+      bool *authenticated_title_cache_hit = nullptr);
   // A dedicated native dispatch thread waits here instead of sharing the
   // account/catalog worker's potentially long network and IME operations.
   bool wait_for_pending(std::chrono::milliseconds timeout);

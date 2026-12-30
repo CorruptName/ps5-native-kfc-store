@@ -105,6 +105,8 @@ struct HelperStatus {
     int error_code = 0;
     bool copy_only = false;
     int local_copy_percent = 0;
+    // Opaque native-only ID of the exact submitted install attempt.
+    std::string attempt_id{};
 };
 
 enum class TitlePresence { unknown, installed, not_installed };
@@ -118,7 +120,8 @@ public:
     // reply, content_id is the actual ID returned by AppInstUtil.
     virtual HelperReply submit(std::string_view ticket_url,
                                std::string_view content_name,
-                               std::string_view content_id) = 0;
+                               std::string_view content_id,
+                               std::string_view attempt_id) = 0;
     virtual HelperStatus status() = 0;
     // Read-only, exact-title query. Unknown includes any transport or probe
     // failure and can never authorize a same-title reinstall.
@@ -156,8 +159,9 @@ struct Status {
     State state = State::idle;
     std::string job_id;
     std::string package_id;
-    // Store-safe synthetic ID for the job represented by this status.
-    std::string store_product_id;
+    // Public synthetic ID only, and only after the native helper confirms
+    // the exact content ID for this broker request.
+    std::string active_store_product_id;
     JobStatus backend;
     HelperStatus helper;
     bool helper_matches = false;
@@ -181,8 +185,10 @@ public:
     bool session_bound() const { return !origin_.empty() && !bearer_.empty(); }
     // Returns only Store-safe JSON. The product/package map remains native.
     bool refresh_store_projection(std::string &store_safe_json);
-    InstallResult install_product(std::string_view store_product_id);
-    InstallResult install(std::string_view package_id);
+    InstallResult install_product(std::string_view store_product_id,
+                                  std::string_view attempt_id = {});
+    InstallResult install(std::string_view package_id,
+                          std::string_view attempt_id = {});
     Status status();
     // Store-safe product IDs only. Probe at most one completed base title per
     // idle status request; a targeted pre-dispatch query always probes fresh.
@@ -197,12 +203,13 @@ private:
     std::string job_id_;
     std::string package_id_;
     std::string content_id_;
+    std::string attempt_id_;
     std::vector<ProductSelection> selections_;
     State state_ = State::idle;
     bool in_flight_ = false;
-    // Only a lost helper reply may be reconciled from later exact native
-    // status. A received reply with a different content ID must stay gated.
-    bool awaiting_lost_reply_reconciliation_ = false;
+    // A lost helper reply may be reconciled by a later exact active content
+    // match. An explicit mismatched reply must never use that recovery path.
+    bool uncertain_recoverable_ = false;
     struct CompletedBase {
         std::string product_id;
         std::string title_id;

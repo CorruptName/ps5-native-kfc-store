@@ -335,7 +335,7 @@ test("every default section matches preview selection, with distinct discovery a
   }
 });
 
-test("game detail confirms PS5 acceptance without a progress page or percentage fields", async () => {
+test("game detail confirms PS5 acceptance while preserving upstream progress views", async () => {
   const {context,instance,full} = harness();
   const experience=await instance.loadBgsExperience('storeExperience');
   const product=snapshot().categoryResponse.products[0].id;
@@ -348,10 +348,13 @@ test("game detail confirms PS5 acceptance without a progress page or percentage 
     assert.equal(cta.attributes.text,'Added to Downloads');
     assert.equal(cta.attributes.isButton,false);
     assert.equal(cta.attributes.link,undefined);
-    assert.ok(!view.children.some(c=>c.name==='KFC install-progress'));
+    const progress=view.children.find(c=>c.name==='KFC install-progress');
+    assert.equal(!!progress,state==='transferring');
+    if(progress) assert.match(progress.attributes.text,/75%/);
     const fallback=full.syntheticView(experience.id,full.confirmationViewId(product));
-    assert.ok(!fallback.children.some(c=>c.name==='KFC confirmation-status'));
-    assert.equal(fallback.attributes.reportingName,'KFC product details');
+    assert.ok(fallback.children.some(c=>c.name==='KFC confirmation-status'));
+    const back=fallback.children.find(c=>c.name==='KFC confirmation-back');
+    assert.equal(back.attributes.link,'EMS_VIEW:'+full.detailViewId(product));
   }
   for (const state of ['submitting','checking','failed']) {
     context.__kfcStoreInstallStateV1={state,productId:product};
@@ -377,6 +380,8 @@ test("confirmed storage rejection explains recovery and enables Retry only with 
   assert.equal(cta.attributes.isButton,true);
   assert.match(JSON.stringify(view),/Not enough space on the installation drive/);
   assert.match(JSON.stringify(view),/PS5 Settings > Storage/);
+  assert.match(JSON.stringify(full.syntheticView(experience.id,full.confirmationViewId(product))),
+    /Not enough space on the installation drive/);
   assert.match(JSON.stringify(viewFor({...status,nativeResult:-1})),/0xFFFFFFFF/);
   const uncertain=viewFor({...status,state:'uncertain',queueOpen:false});
   assert.equal(uncertain.children.find(c=>c.name==='KFC install-cta').attributes.isButton,false);
